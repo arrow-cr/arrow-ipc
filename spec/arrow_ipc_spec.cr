@@ -706,4 +706,174 @@ describe Querious::ArrowIpc do
       end
     end
   end
+
+  describe "Arrow Flight split-message helpers & extended types" do
+    it "encodes encapsulated IPC v5 Schema, raw Flatbuffer Schema, and decodes v5/v4/raw" do
+      schema = Schema.new([
+        Field.new("trace_id", DataType.utf8_view, nullable: false),
+        Field.new("start_time", DataType.timestamp(TimeUnit::Nanosecond, nil), nullable: false),
+        Field.new("utc_time", DataType.timestamp(TimeUnit::Nanosecond, "UTC"), nullable: true),
+        Field.new("duration_ns", DataType.duration(TimeUnit::Nanosecond), nullable: false),
+        Field.new("raw_bin", DataType.binary_view, nullable: true),
+        Field.new("amount", DataType.decimal128(18, 4), nullable: true),
+        Field.new("attrs", DataType.map(DataType.utf8_view, DataType.utf8_view), nullable: true),
+        Field.new("empty_col", DataType.null, nullable: true),
+        Field.new("buckets", DataType.list(DataType.uint64, "item"), nullable: true),
+      ])
+
+      # 1. Encapsulated IPC v5 Schema (FlightInfo.schema / ActionCreatePreparedStatementResult)
+      enc_v5 = ArrowIpc.encode_schema_message(schema)
+      IO::ByteFormat::LittleEndian.decode(UInt32, enc_v5[0, 4]).should eq(0xFFFFFFFF_u32)
+      padded_len = IO::ByteFormat::LittleEndian.decode(Int32, enc_v5[4, 4])
+      (padded_len % 8).should eq(0)
+      enc_v5.size.should eq(8 + padded_len)
+      ArrowIpc.decode_schema_message(enc_v5).should eq(schema)
+
+      # 2. Raw Flatbuffer Message(Schema) (FlightData.data_header)
+      raw_fb = ArrowIpc.encode_schema_flatbuffer(schema)
+      IO::ByteFormat::LittleEndian.decode(UInt32, raw_fb[0, 4]).should_not eq(0xFFFFFFFF_u32)
+      ArrowIpc.message_header_type(raw_fb).should eq(ArrowIpc::MESSAGE_HEADER_SCHEMA)
+      ArrowIpc.decode_schema_message(raw_fb).should eq(schema)
+
+      # 3. Legacy IPC v4 length-prefixed Message(Schema)
+      v4 = Bytes.new(4 + raw_fb.size)
+      IO::ByteFormat::LittleEndian.encode(raw_fb.size.to_i32, v4[0, 4])
+      raw_fb.copy_to(v4[4, raw_fb.size])
+      ArrowIpc.decode_schema_message(v4).should eq(schema)
+    end
+
+    it "round-trips encode_record_batch_parts / decode_record_batch_parts across Null, BinaryView, Decimal128, Map, Dictionary, and 0-row batches" do
+      with_checked_pool do |pool|
+        map_dt = DataType.map(DataType.utf8_view, DataType.int64, keys_sorted: true)
+        dec_dt = DataType.decimal128(18, 2)
+        schema = Schema.new([
+          Field.new("n", DataType.null, nullable: true),
+          Field.new("b", DataType.binary_view, nullable: true),
+          Field.new("d", dec_dt, nullable: true),
+          Field.new("m", map_dt, nullable: true),
+          Field.new("s", DataType.utf8_view, nullable: true),
+          Field.new("ts", DataType.timestamp(TimeUnit::Nanosecond, nil), nullable: false),
+        ])
+
+        # Build BinaryView with real binary (non-UTF8) bytes + null
+        bv_builder = Utf8ViewArrayBuilder.new(2, pool: pool)
+        bv_builder.append_bytes(Bytes[0xFF_u8, 0x00_u8, 0xFE_u8, 0x42_u8])
+        bv_builder.append_null
+        bv_utf8 = bv_builder.finish
+        bin_col = SchemaEvolution::BinaryViewNullArray.new(
+          bv_utf8.views.retain,
+          bv_utf8.data_buffers.map(&.retain),
+          bv_utf8.length,
+          bv_utf8.validity.try(&.retain),
+        )
+        bv_utf8.release
+
+        # Build Decimal128 column with 2 rows (1 non-null, 1 null)
+        dec_buf = AlignedBuffer.allocate(32, pool: pool, zero: true)
+        IO::ByteFormat::LittleEndian.encode(12345_i64, Bytes.new(dec_buf.data_ptr, 8))
+        dec_valid = ValidityBitmap.from_bools([true, false], pool: pool)
+        dec_col = SchemaEvolution::Decimal128NullArray.new(dec_buf, 2, dec_valid, dec_dt)
+
+        # Build Map<Utf8View, Int64> column: [{"a" => 10, "b" => 20}, nil]
+        map_offsets = AlignedBuffer.allocate(12, pool: pool, zero: true)
+        map_offsets.as_ptr(Int32)[0] = 0
+        map_offsets.as_ptr(Int32)[1] = 2
+        map_offsets.as_ptr(Int32)[2] = 2
+        m_keys = Utf8ViewArray.from_values(["a", "b"], pool: pool)
+        m_vals = Int64Array.from_nullable([10_i64, 20_i64], pool: pool)
+        m_entries = StructArray.new(["key", "value"], [m_keys.as(ColumnArray), m_vals.as(ColumnArray)], 2, nil)
+        map_valid = ValidityBitmap.from_bools([true, false], pool: pool)
+        map_col = ListArray.new(map_offsets, m_entries, 2, map_valid, 0, map_dt)
+
+        batch = RecordBatch.new(schema, [
+          SchemaEvolution::NullColumnArray.new(2).as(ColumnArray),
+          bin_col.as(ColumnArray),
+          dec_col.as(ColumnArray),
+          map_col.as(ColumnArray),
+          Utf8ViewArray.from_nullable(["only-one-utf8", nil], pool: pool).as(ColumnArray),
+          Int64Array.from_values([1_700_000_000_000_000_000_i64, 1_700_000_000_000_000_001_i64], pool: pool, data_type: DataType.timestamp(TimeUnit::Nanosecond, nil)).as(ColumnArray),
+        ])
+
+        begin
+          header_fb, body = ArrowIpc.encode_record_batch_parts(batch, pool)
+
+          # Verify FlightData.data_header is a raw Flatbuffer Message(RecordBatch)
+          IO::ByteFormat::LittleEndian.decode(UInt32, header_fb[0, 4]).should_not eq(0xFFFFFFFF_u32)
+          ArrowIpc.message_header_type(header_fb).should eq(ArrowIpc::MESSAGE_HEADER_RECORD_BATCH)
+          msg_tbl = ArrowIpc::FlatBuffers::Table.root(header_fb)
+          msg_tbl.get_i16(0).should eq(ArrowIpc::METADATA_VERSION_V5)
+          msg_tbl.get_i64(3).should eq(body.size.to_i64)
+          (body.size % 8).should eq(0)
+
+          decoded = ArrowIpc.decode_record_batch_parts(header_fb, body, schema, pool)
+          begin
+            decoded.row_count.should eq(2)
+            decoded[0].data_type.should eq(DataType.null)
+            decoded[0].null_count.should eq(2)
+
+            dec_bin = decoded[1].as(SchemaEvolution::BinaryViewNullArray)
+            dec_bin.data_type.should eq(DataType.binary_view)
+            dec_bin.raw_bytes(0).should eq(Bytes[0xFF_u8, 0x00_u8, 0xFE_u8, 0x42_u8])
+            dec_bin.null?(1).should be_true
+
+            dec_d = decoded[2].as(SchemaEvolution::Decimal128NullArray)
+            dec_d.data_type.should eq(dec_dt)
+            IO::ByteFormat::LittleEndian.decode(Int64, Bytes.new(dec_d.values.data_ptr, 8)).should eq(12345_i64)
+            dec_d.null?(1).should be_true
+
+            dec_m = decoded[3].as(ListArray)
+            dec_m.data_type.should eq(map_dt)
+            dec_m.value_range(0).should eq({0, 2})
+            dec_m.null?(1).should be_true
+            dec_entries = dec_m.values.as(StructArray)
+            dec_entries.children[0].as(Utf8ViewArray).to_a.should eq(["a", "b"])
+            dec_entries.children[1].as(Int64Array).to_a.should eq([10_i64, 20_i64])
+
+            decoded[4].as(Utf8ViewArray).to_a.should eq(["only-one-utf8", nil])
+            decoded[5].as(Int64Array).to_a.should eq([1_700_000_000_000_000_000_i64, 1_700_000_000_000_000_001_i64])
+          ensure
+            decoded.release
+          end
+
+          # Verify DictionaryArray round-trip (unpacked cleanly to Utf8 on the wire)
+          dict_src = Utf8ViewArray.from_nullable(["svc-a", "svc-b", nil, "svc-a"], pool: pool)
+          dict_col = DictionaryArray.encode(dict_src, pool)
+          dict_src.release
+          dict_schema = Schema.new([Field.new("svc", dict_col.data_type, nullable: true)])
+          dict_batch = RecordBatch.new(dict_schema, [dict_col.as(ColumnArray)])
+          begin
+            wire_schema = ArrowIpc.decode_schema_message(ArrowIpc.encode_schema_flatbuffer(dict_schema))
+            wire_schema[0].data_type.should eq(DataType.utf8_view)
+            dh, db = ArrowIpc.encode_record_batch_parts(dict_batch, pool)
+            dec_utf8_batch = ArrowIpc.decode_record_batch_parts(dh, db, wire_schema, pool)
+            begin
+              dec_utf8_batch[0].as(Utf8ViewArray).to_a.should eq(["svc-a", "svc-b", nil, "svc-a"])
+            ensure
+              dec_utf8_batch.release
+            end
+          ensure
+            dict_batch.release
+          end
+
+          # Verify 0-row batch with empty body round-trips cleanly
+          empty_schema = Schema.new([Field.new("v", DataType.int64, nullable: false)])
+          empty_batch = RecordBatch.new(empty_schema, [Int64Array.from_values([] of Int64, pool: pool).as(ColumnArray)])
+          begin
+            eh, eb = ArrowIpc.encode_record_batch_parts(empty_batch, pool)
+            eb.should be_empty
+            dec_empty = ArrowIpc.decode_record_batch_parts(eh, eb, empty_schema, pool)
+            begin
+              dec_empty.row_count.should eq(0)
+            ensure
+              dec_empty.release
+            end
+          ensure
+            empty_batch.release
+          end
+        ensure
+          batch.release
+        end
+      end
+    end
+  end
 end

@@ -63,6 +63,7 @@ module Querious
     ARROW_TYPE_INTERVAL       = 11_u8
     ARROW_TYPE_LIST           = 12_u8
     ARROW_TYPE_STRUCT         = 13_u8
+    ARROW_TYPE_MAP            = 17_u8
     ARROW_TYPE_DURATION       = 18_u8
     ARROW_TYPE_LARGE_BINARY   = 19_u8
     ARROW_TYPE_LARGE_UTF8     = 20_u8
@@ -139,6 +140,79 @@ module Querious
       pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
     ) : {Columnar::Schema, Array(Columnar::RecordBatch)}
       StreamReader.decode_stream(bytes, pool)
+    end
+
+    # Encodes `schema` as an encapsulated Apache Arrow IPC v5 Schema message:
+    # `[0xFF, 0xFF, 0xFF, 0xFF]` + `uint32_le(padded_len)` + 8-byte-aligned
+    # Flatbuffer `Message(Schema)`.
+    #
+    # Used for Arrow Flight `FlightInfo.schema`, Flight SQL
+    # `ActionCreatePreparedStatementResult.{dataset_schema, parameter_schema}`,
+    # and `CommandGetTables` `table_schema` column values.
+    def encode_schema_message(schema : Columnar::Schema) : Bytes
+      fb_bytes = MetadataCodec.encode_schema_message(schema)
+      padded_fb_len = align8(fb_bytes.size.to_i64).to_i32
+      buf = Bytes.new(8 + padded_fb_len, 0_u8)
+      IO::ByteFormat::LittleEndian.encode(CONTINUATION_MARKER, buf[0, 4])
+      IO::ByteFormat::LittleEndian.encode(padded_fb_len, buf[4, 4])
+      fb_bytes.copy_to(buf[8, fb_bytes.size]) if fb_bytes.size > 0
+      buf
+    end
+
+    # Encodes `schema` as a raw Flatbuffer `Message(Schema)` (without
+    # continuation marker or length prefix), matching Arrow Flight
+    # `FlightData.data_header`.
+    def encode_schema_flatbuffer(schema : Columnar::Schema) : Bytes
+      MetadataCodec.encode_schema_message(schema)
+    end
+
+    # Encodes `batch` into `{raw_flatbuffer_message, aligned_data_body}`
+    # matching Arrow Flight `FlightData.{data_header, data_body}`.
+    def encode_record_batch_parts(
+      batch : Columnar::RecordBatch,
+      pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
+    ) : {Bytes, Bytes}
+      WireCodec.encode_record_batch_parts(batch, pool)
+    end
+
+    # Decodes an Arrow IPC `Schema` from either:
+    # - Encapsulated IPC v5 (`0xFFFFFFFF` + `int32_le(len)` + Flatbuffer `Message(Schema)`)
+    # - Encapsulated IPC v4 (`int32_le(len)` + Flatbuffer `Message(Schema)`)
+    # - Raw Flatbuffer `Message(Schema)` (e.g. `FlightData.data_header`)
+    def decode_schema_message(bytes : Bytes) : Columnar::Schema
+      msg_table = WireCodec.unwrap_message_table(bytes)
+      header_type = msg_table.get_u8(1, 0_u8)
+      unless header_type == MESSAGE_HEADER_SCHEMA
+        raise Error.new("Expected Arrow IPC Schema message (1), got header_type=#{header_type}")
+      end
+      schema_tbl = msg_table.get_table(2) || raise Error.new("Arrow IPC Schema message missing header table")
+      MetadataCodec.parse_schema(schema_tbl)
+    end
+
+    # Decodes a `RecordBatch` from Arrow Flight `FlightData.{data_header, data_body}`.
+    # Accepts both raw Flatbuffer `Message(RecordBatch)` and encapsulated IPC framing.
+    def decode_record_batch_parts(
+      header_fb : Bytes,
+      body : Bytes,
+      schema : Columnar::Schema,
+      pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
+    ) : Columnar::RecordBatch
+      msg_table = WireCodec.unwrap_message_table(header_fb)
+      header_type = msg_table.get_u8(1, 0_u8)
+      unless header_type == MESSAGE_HEADER_RECORD_BATCH
+        raise Error.new("Expected Arrow IPC RecordBatch message (3), got header_type=#{header_type}")
+      end
+      rb_tbl = msg_table.get_table(2) || raise Error.new("Arrow IPC RecordBatch message missing header table")
+      WireCodec.decode_record_batch(rb_tbl, body, schema, pool)
+    end
+
+    # Inspects the `Message.header_type` discriminator from a raw or encapsulated
+    # Arrow IPC Flatbuffer `Message`, returning `nil` if `bytes` is empty or invalid.
+    def message_header_type(bytes : Bytes) : UInt8?
+      return nil if bytes.size < 4
+      WireCodec.unwrap_message_table(bytes).get_u8(1, 0_u8)
+    rescue
+      nil
     end
 
     # Flatbuffers metadata encoder/decoder for Arrow `Schema`, `Message`, `RecordBatch`, and `Footer`.
@@ -287,6 +361,11 @@ module Querious
 
       private def build_field(fb : FlatBuffers::Builder, field : Columnar::Field) : UInt32
         dt = field.data_type
+        if dt.kind.dictionary?
+          # Unpack Dictionary<index, value> to its logical value type on the wire so
+          # stateless single-message Flight/IPC consumers need no DictionaryBatch preamble.
+          dt = dt.dict_value_type
+        end
 
         child_offsets = case dt.kind
                         when .list?
@@ -296,6 +375,20 @@ module Querious
                           dt.struct_fields.map do |cname, cdt|
                             build_field(fb, Columnar::Field.new(cname, cdt, nullable: true))
                           end
+                        when .map?
+                          key_off = build_field(fb, Columnar::Field.new(dt.map_key_name, dt.map_key_type, nullable: false))
+                          val_off = build_field(fb, Columnar::Field.new(dt.map_value_name, dt.map_value_type, nullable: true))
+                          kv_vec = fb.create_offset_vector([key_off, val_off])
+                          fb.start_object(0)
+                          st_type_off = fb.end_object
+                          entries_name_off = fb.create_string("entries")
+                          fb.start_object(7)
+                          fb.add_uoffset(0, entries_name_off)
+                          fb.add_bool(1, false, false)
+                          fb.add_u8(2, ARROW_TYPE_STRUCT, 0_u8)
+                          fb.add_uoffset(3, st_type_off)
+                          fb.add_uoffset(5, kv_vec)
+                          [fb.end_object]
                         else
                           [] of UInt32
                         end
@@ -380,6 +473,16 @@ module Querious
         when .struct?
           fb.start_object(0)
           {ARROW_TYPE_STRUCT, fb.end_object}
+        when .map?
+          fb.start_object(1)
+          fb.add_bool(0, dt.keys_sorted?, false)
+          {ARROW_TYPE_MAP, fb.end_object}
+        when .decimal128?
+          fb.start_object(3)
+          fb.add_i32(0, dt.decimal_precision.to_i32, 0)
+          fb.add_i32(1, dt.decimal_scale.to_i32, 0)
+          fb.add_i32(2, 128, 128)
+          {ARROW_TYPE_DECIMAL, fb.end_object}
         else
           raise UnsupportedError.new("Arrow IPC does not support encoding DataType #{dt}")
         end
@@ -469,6 +572,31 @@ module Querious
         when ARROW_TYPE_STRUCT
           struct_fields = children.map { |c| {c.name, c.data_type} }
           Columnar::DataType.struct_type(struct_fields)
+        when ARROW_TYPE_MAP
+          keys_sorted = type_tbl ? type_tbl.get_bool(0, false) : false
+          if children.empty? || !children[0].data_type.struct?
+            raise Error.new("Arrow IPC Map field missing entries struct child")
+          end
+          sfields = children[0].data_type.struct_fields
+          if sfields.size < 2
+            raise Error.new("Arrow IPC Map entries struct must have at least 2 fields")
+          end
+          Columnar::DataType.map(
+            sfields[0][1],
+            sfields[1][1],
+            key_name: sfields[0][0],
+            value_name: sfields[1][0],
+            keys_sorted: keys_sorted,
+          )
+        when ARROW_TYPE_DECIMAL
+          t = type_tbl || raise Error.new("Arrow IPC Decimal field missing type table")
+          precision = t.get_i32(0, 38)
+          scale = t.get_i32(1, 0)
+          bit_width = t.get_i32(2, 128)
+          unless bit_width == 128
+            raise UnsupportedError.new("Unsupported Arrow Decimal bitWidth #{bit_width} (only 128 supported)")
+          end
+          Columnar::DataType.decimal128(precision, scale)
         else
           raise UnsupportedError.new("Unsupported Arrow IPC Type discriminator #{type_disc}")
         end
@@ -628,6 +756,85 @@ module Querious
                      end
 
         {msg_table, body_bytes}
+      end
+
+      # Unwraps a Flatbuffer `Message` table from:
+      # - Encapsulated IPC v5 (`0xFFFFFFFF` + `int32_le(len)` + Flatbuffer `Message`)
+      # - Encapsulated IPC v4 (`int32_le(len)` + Flatbuffer `Message`)
+      # - Raw Flatbuffer `Message` (e.g. `FlightData.data_header`)
+      def unwrap_message_table(bytes : Bytes) : FlatBuffers::Table
+        raise Error.new("Arrow IPC message buffer too small (#{bytes.size} bytes)") if bytes.size < 4
+
+        first_word = IO::ByteFormat::LittleEndian.decode(UInt32, bytes[0, 4])
+        fb_bytes = if first_word == CONTINUATION_MARKER
+                     raise Error.new("Truncated Arrow IPC v5 message header") if bytes.size < 8
+                     meta_len = IO::ByteFormat::LittleEndian.decode(Int32, bytes[4, 4])
+                     if meta_len <= 0 || 8 + meta_len > bytes.size
+                       raise Error.new("Invalid Arrow IPC v5 metadata length: #{meta_len} (buffer size #{bytes.size})")
+                     end
+                     bytes[8, meta_len]
+                   elsif first_word > 0_u32 &&
+                         (4_i64 + first_word.to_i64 == bytes.size.to_i64 ||
+                          4_i64 + first_word.to_i64 + 8_i64 == bytes.size.to_i64)
+                     # Legacy IPC v4 length-prefixed Message (optionally followed by 8-byte EOS)
+                     bytes[4, first_word.to_i32]
+                   else
+                     # Raw Flatbuffers Message (standard FlightData.data_header)
+                     bytes
+                   end
+
+        FlatBuffers::Table.root(fb_bytes)
+      end
+
+      # Encodes a `RecordBatch` into `{raw_flatbuffer_message, aligned_data_body}`
+      # with `bodyLength == aligned_data_body.size`, suitable for Arrow Flight
+      # `FlightData.{data_header, data_body}`.
+      def encode_record_batch_parts(
+        batch : Columnar::RecordBatch,
+        pool : Columnar::MemoryPool,
+      ) : {Bytes, Bytes}
+        dense = batch.filtered? ? Columnar::Kernels.compact(batch, pool) : nil
+        target = dense || batch
+        temp_arrays = [] of Columnar::ColumnArray
+
+        begin
+          nodes = [] of FieldNode
+          buffers = [] of BufferMeta
+          chunks = [] of Bytes
+          body_offset = 0_i64
+
+          target.columns.each do |col|
+            body_offset = encode_column(col, nodes, buffers, chunks, body_offset, temp_arrays, pool)
+          end
+
+          fb_bytes = MetadataCodec.encode_record_batch_message(
+            target.row_count.to_i64,
+            nodes,
+            buffers,
+            body_offset,
+          )
+
+          body = if body_offset > 0_i64
+                   buf = Bytes.new(body_offset.to_i32, 0_u8)
+                   pos = 0_i64
+                   chunks.each do |chunk|
+                     next if chunk.empty?
+                     chunk.copy_to(buf[pos.to_i32, chunk.size])
+                     pos += ArrowIpc.align8(chunk.size.to_i64)
+                   end
+                   if pos != body_offset
+                     raise Error.new("Arrow IPC body length mismatch: wrote #{pos}, expected #{body_offset}")
+                   end
+                   buf
+                 else
+                   Bytes.empty
+                 end
+
+          {fb_bytes, body}
+        ensure
+          temp_arrays.each(&.release)
+          dense.try(&.release)
+        end
       end
 
       # Encodes and writes a `RecordBatch` as an encapsulated Arrow IPC message.
@@ -841,6 +1048,34 @@ module Querious
             body_offset = encode_column(child, nodes, buffers, chunks, body_offset, temp_arrays, pool)
           end
           body_offset
+        when SchemaEvolution::NullColumnArray
+          # Arrow IPC Null layout: 1 FieldNode, 0 Buffers.
+          nodes << FieldNode.new(col.length.to_i64, col.length.to_i64)
+          body_offset
+        when SchemaEvolution::Decimal128NullArray
+          nodes << FieldNode.new(col.length.to_i64, col.null_count.to_i64)
+          body_offset = push_validity(col, buffers, chunks, body_offset)
+          byte_len = col.length * SchemaEvolution::Decimal128NullArray::BYTE_WIDTH
+          val_bytes = byte_len > 0 ? Bytes.new(col.values.data_ptr, byte_len) : Bytes.empty
+          push_buffer(val_bytes, buffers, chunks, body_offset)
+        when Columnar::DictionaryArray
+          mat = if col.values.is_a?(Columnar::Utf8ViewArray)
+                  col.decode_utf8(pool)
+                elsif col.values.length == 0
+                  SchemaEvolution.build_null_array(col.data_type.dict_value_type, col.length, pool)
+                else
+                  indices = Array(UInt32).new(col.length) do |i|
+                    col.null?(i) ? 0_u32 : col.key_at(i).to_u32
+                  end
+                  sel = Columnar::SelectionVector.from_indices(indices)
+                  begin
+                    Columnar::Kernels.take(col.values, sel, pool)
+                  ensure
+                    sel.release
+                  end
+                end
+          temp_arrays << mat
+          encode_column(mat, nodes, buffers, chunks, body_offset, temp_arrays, pool)
         else
           raise UnsupportedError.new("Arrow IPC cannot encode column array type #{col.class}")
         end
@@ -931,10 +1166,43 @@ module Querious
               bytes = val.raw_bytes(0)
               len.times { builder.append_bytes(bytes) }
             end
-            builder.finish
+            finished = builder.finish
+            if val.is_a?(SchemaEvolution::BinaryViewNullArray)
+              begin
+                SchemaEvolution::BinaryViewNullArray.new(
+                  finished.views.retain,
+                  finished.data_buffers.map(&.retain),
+                  finished.length,
+                  finished.validity.try(&.retain),
+                )
+              ensure
+                finished.release
+              end
+            else
+              finished
+            end
           rescue ex
             builder.release
             raise ex
+          end
+        when SchemaEvolution::NullColumnArray
+          SchemaEvolution::NullColumnArray.new(len)
+        when SchemaEvolution::Decimal128NullArray
+          bw = SchemaEvolution::Decimal128NullArray::BYTE_WIDTH
+          if is_null
+            buf = Columnar::AlignedBuffer.allocate(len.to_i64 * bw, pool: pool, zero: true)
+            begin
+              bm = len > 0 ? Columnar::ValidityBitmap.new_filled(len, false, pool: pool) : nil
+              SchemaEvolution::Decimal128NullArray.new(buf, len, bm, val.data_type)
+            rescue ex
+              buf.release
+              raise ex
+            end
+          else
+            buf = Columnar::AlignedBuffer.allocate(len.to_i64 * bw, pool: pool, zero: false)
+            src = Bytes.new(val.values.data_ptr, bw)
+            len.times { |i| src.copy_to(Bytes.new(buf.data_ptr + i * bw, bw)) }
+            SchemaEvolution::Decimal128NullArray.new(buf, len, nil, val.data_type)
           end
         else
           raise UnsupportedError.new("Arrow IPC cannot materialize ConstantArray wrapping #{val.class}")
@@ -1042,10 +1310,30 @@ module Querious
           decode_primitive(Float64, dt, cursor, nodes, buffers, body, pool)
         when .utf8_view?
           decode_utf8_to_view(cursor, nodes, buffers, body, pool)
+        when .binary_view?
+          decode_binary_to_view(cursor, nodes, buffers, body, pool)
+        when .null?
+          node = cursor.next_node(nodes)
+          SchemaEvolution::NullColumnArray.new(node.length.to_i32)
+        when .decimal128?
+          decode_decimal128(dt, cursor, nodes, buffers, body, pool)
         when .list?
           decode_list(dt, cursor, nodes, buffers, body, pool)
         when .struct?
           decode_struct(dt, cursor, nodes, buffers, body, pool)
+        when .map?
+          decode_map(dt, cursor, nodes, buffers, body, pool)
+        when .dictionary?
+          decoded = decode_column(dt.dict_value_type, cursor, nodes, buffers, body, pool)
+          if decoded.is_a?(Columnar::Utf8ViewArray)
+            begin
+              Columnar::DictionaryArray.encode(decoded, pool)
+            ensure
+              decoded.release
+            end
+          else
+            decoded
+          end
         else
           raise UnsupportedError.new("Arrow IPC cannot decode DataType #{dt}")
         end
@@ -1128,7 +1416,7 @@ module Querious
         off_bytes = slice_body(body, off_meta)
         data_bytes = slice_body(body, data_meta)
 
-        is_large_offsets = len > 0 && off_bytes.size >= (len + 1) * 8
+        is_large_offsets = len > 0 && off_bytes.size == (len + 1) * 8
         builder = Columnar::Utf8ViewArrayBuilder.new(len, pool: pool)
         begin
           len.times do |i|
@@ -1156,6 +1444,92 @@ module Querious
           builder.finish
         rescue ex
           builder.release
+          raise ex
+        end
+      end
+
+      private def decode_binary_to_view(
+        cursor : DecodeCursor,
+        nodes : Array(FieldNode),
+        buffers : Array(BufferMeta),
+        body : Bytes,
+        pool : Columnar::MemoryPool,
+      ) : SchemaEvolution::BinaryViewNullArray
+        utf8 = decode_utf8_to_view(cursor, nodes, buffers, body, pool)
+        begin
+          SchemaEvolution::BinaryViewNullArray.new(
+            utf8.views.retain,
+            utf8.data_buffers.map(&.retain),
+            utf8.length,
+            utf8.validity.try(&.retain),
+          )
+        ensure
+          utf8.release
+        end
+      end
+
+      private def decode_decimal128(
+        dt : Columnar::DataType,
+        cursor : DecodeCursor,
+        nodes : Array(FieldNode),
+        buffers : Array(BufferMeta),
+        body : Bytes,
+        pool : Columnar::MemoryPool,
+      ) : SchemaEvolution::Decimal128NullArray
+        node = cursor.next_node(nodes)
+        val_meta = cursor.next_buffer(buffers)
+        data_meta = cursor.next_buffer(buffers)
+        len = node.length.to_i32
+
+        validity = decode_validity(val_meta, body, len, node.null_count, pool)
+        begin
+          raw = slice_body(body, data_meta)
+          needed = len * SchemaEvolution::Decimal128NullArray::BYTE_WIDTH
+          val_buf = Columnar::AlignedBuffer.allocate(needed, pool: pool, zero: true)
+          copy_len = Math.min(raw.size, needed)
+          raw[0, copy_len].copy_to(Bytes.new(val_buf.data_ptr, copy_len)) if copy_len > 0
+          SchemaEvolution::Decimal128NullArray.new(val_buf, len, validity, dt)
+        rescue ex
+          validity.try(&.release)
+          raise ex
+        end
+      end
+
+      private def decode_map(
+        dt : Columnar::DataType,
+        cursor : DecodeCursor,
+        nodes : Array(FieldNode),
+        buffers : Array(BufferMeta),
+        body : Bytes,
+        pool : Columnar::MemoryPool,
+      ) : Columnar::ListArray
+        node = cursor.next_node(nodes)
+        val_meta = cursor.next_buffer(buffers)
+        off_meta = cursor.next_buffer(buffers)
+        len = node.length.to_i32
+
+        validity = decode_validity(val_meta, body, len, node.null_count, pool)
+        off_buf : Columnar::AlignedBuffer? = nil
+        entries : Columnar::StructArray? = nil
+        begin
+          raw_off = slice_body(body, off_meta)
+          needed = (len + 1) * 4
+          ob = Columnar::AlignedBuffer.allocate(needed, pool: pool, zero: true)
+          off_buf = ob
+          copy_len = Math.min(raw_off.size, needed)
+          raw_off[0, copy_len].copy_to(Bytes.new(ob.data_ptr, copy_len)) if copy_len > 0
+
+          entries_dt = Columnar::DataType.struct_type([
+            {dt.map_key_name, dt.map_key_type},
+            {dt.map_value_name, dt.map_value_type},
+          ])
+          ch = decode_struct(entries_dt, cursor, nodes, buffers, body, pool)
+          entries = ch
+          Columnar::ListArray.new(ob, ch, len, validity, 0, dt)
+        rescue ex
+          entries.try(&.release)
+          off_buf.try(&.release)
+          validity.try(&.release)
           raise ex
         end
       end
