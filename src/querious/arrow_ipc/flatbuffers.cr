@@ -462,19 +462,26 @@ module Querious
 
         def self.root(bytes : Bytes) : Table
           raise Error.new("FlatBuffers buffer too small (#{bytes.size} bytes)") if bytes.size < 4
-          root_pos = IO::ByteFormat::LittleEndian.decode(UInt32, bytes[0, 4]).to_i32
-          if root_pos < 4 || root_pos + 4 > bytes.size
-            raise Error.new("FlatBuffers root offset #{root_pos} out of bounds for size #{bytes.size}")
+          root_pos_i64 = IO::ByteFormat::LittleEndian.decode(UInt32, bytes[0, 4]).to_i64
+          if root_pos_i64 < 4_i64 || root_pos_i64 + 4_i64 > bytes.size.to_i64
+            raise Error.new("FlatBuffers root offset #{root_pos_i64} out of bounds for size #{bytes.size}")
           end
-          new(bytes, root_pos)
+          new(bytes, root_pos_i64.to_i32)
         end
 
         def initialize(@bytes : Bytes, @pos : Int32)
+          if @pos < 0 || @pos + 4 > @bytes.size
+            raise Error.new("FlatBuffers table position #{@pos} out of bounds for size #{@bytes.size}")
+          end
         end
 
         @[AlwaysInline]
         def vtable_pos : Int32
-          @pos - read_i32(@pos)
+          vt_pos = @pos.to_i64 - read_i32(@pos).to_i64
+          if vt_pos < 0_i64 || vt_pos + 4_i64 > @bytes.size.to_i64
+            raise Error.new("FlatBuffers vtable position #{vt_pos} out of bounds")
+          end
+          vt_pos.to_i32
         end
 
         # Returns the absolute byte offset of field `slot` (0-based), or `0` if absent.
@@ -487,13 +494,18 @@ module Querious
         @[AlwaysInline]
         def voffset(vt_byte_off : Int32) : Int32
           vt_pos = vtable_pos
-          if vt_pos < 0 || vt_pos + 4 > @bytes.size
-            raise Error.new("FlatBuffers vtable position #{vt_pos} out of bounds")
-          end
           vt_len = read_u16(vt_pos).to_i32
+          if vt_len < 4 || vt_pos.to_i64 + vt_len.to_i64 > @bytes.size.to_i64
+            raise Error.new("FlatBuffers vtable length #{vt_len} out of bounds")
+          end
           return 0 if vt_byte_off + 2 > vt_len
           rel = read_u16(vt_pos + vt_byte_off).to_i32
-          rel == 0 ? 0 : @pos + rel
+          return 0 if rel == 0
+          abs = @pos.to_i64 + rel.to_i64
+          if abs < 0_i64 || abs >= @bytes.size.to_i64
+            raise Error.new("FlatBuffers field offset #{abs} out of bounds")
+          end
+          abs.to_i32
         end
 
         def get_bool(slot : Int32, default : Bool = false) : Bool
@@ -554,16 +566,25 @@ module Querious
         def get_string(slot : Int32) : String?
           fpos = field_pos(slot)
           return nil if fpos == 0
-          str_pos = fpos + read_u32(fpos).to_i32
-          len = read_u32(str_pos).to_i32
-          String.new(@bytes[str_pos + 4, len])
+          str_pos = fpos.to_i64 + read_u32(fpos).to_i64
+          if str_pos < 0_i64 || str_pos + 4_i64 > @bytes.size.to_i64
+            raise Error.new("FlatBuffers string offset #{str_pos} out of bounds")
+          end
+          len = read_u32(str_pos.to_i32).to_i64
+          if len < 0_i64 || str_pos + 4_i64 + len > @bytes.size.to_i64
+            raise Error.new("FlatBuffers string length #{len} out of bounds")
+          end
+          String.new(@bytes[str_pos.to_i32 + 4, len.to_i32])
         end
 
         def get_table(slot : Int32) : Table?
           fpos = field_pos(slot)
           return nil if fpos == 0
-          sub_pos = fpos + read_u32(fpos).to_i32
-          Table.new(@bytes, sub_pos)
+          sub_pos = fpos.to_i64 + read_u32(fpos).to_i64
+          if sub_pos < 0_i64 || sub_pos + 4_i64 > @bytes.size.to_i64
+            raise Error.new("FlatBuffers sub-table offset #{sub_pos} out of bounds")
+          end
+          Table.new(@bytes, sub_pos.to_i32)
         end
 
         # Returns the starting byte offset of an inline struct field, or `nil` if absent.
@@ -573,33 +594,46 @@ module Querious
         end
 
         # Returns `{elements_start_pos, element_count}` for a vector field, or `nil` if absent.
-        def vector_info(slot : Int32) : {Int32, Int32}?
+        # Validates that `element_count * elem_size` fits inside `@bytes` to prevent OOM allocation bombs.
+        def vector_info(slot : Int32, elem_size : Int32 = 1) : {Int32, Int32}?
           fpos = field_pos(slot)
           return nil if fpos == 0
-          vec_pos = fpos + read_u32(fpos).to_i32
-          len = read_u32(vec_pos).to_i32
-          {vec_pos + 4, len}
+          vec_pos = fpos.to_i64 + read_u32(fpos).to_i64
+          if vec_pos < 0_i64 || vec_pos + 4_i64 > @bytes.size.to_i64
+            raise Error.new("FlatBuffers vector offset #{vec_pos} out of bounds")
+          end
+          len = read_u32(vec_pos.to_i32).to_i64
+          data_pos = vec_pos + 4_i64
+          byte_span = len * elem_size.to_i64
+          if len < 0_i64 || len > Int32::MAX.to_i64 || byte_span > (@bytes.size.to_i64 - data_pos)
+            raise Error.new("FlatBuffers vector length #{len} (elem_size=#{elem_size}) exceeds buffer size #{@bytes.size}")
+          end
+          {data_pos.to_i32, len.to_i32}
         end
 
         def get_table_vector(slot : Int32) : Array(Table)
-          info = vector_info(slot)
+          info = vector_info(slot, elem_size: 4)
           return [] of Table unless info
           data_pos, len = info
           Array(Table).new(len) do |i|
             epos = data_pos + i * 4
-            Table.new(@bytes, epos + read_u32(epos).to_i32)
+            sub_pos = epos.to_i64 + read_u32(epos).to_i64
+            if sub_pos < 0_i64 || sub_pos + 4_i64 > @bytes.size.to_i64
+              raise Error.new("FlatBuffers table vector element offset #{sub_pos} out of bounds")
+            end
+            Table.new(@bytes, sub_pos.to_i32)
           end
         end
 
         def get_i64_vector(slot : Int32) : Array(Int64)
-          info = vector_info(slot)
+          info = vector_info(slot, elem_size: 8)
           return [] of Int64 unless info
           data_pos, len = info
           Array(Int64).new(len) { |i| read_i64(data_pos + i * 8) }
         end
 
         def get_byte_vector(slot : Int32) : Bytes?
-          info = vector_info(slot)
+          info = vector_info(slot, elem_size: 1)
           return nil unless info
           data_pos, len = info
           @bytes[data_pos, len]

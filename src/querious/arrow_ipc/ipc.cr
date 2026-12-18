@@ -324,7 +324,7 @@ module Querious
       ) : {Int64, Array(FieldNode), Array(BufferMeta)}
         row_count = table.get_i64(0, 0_i64)
 
-        nodes = if info = table.vector_info(1)
+        nodes = if info = table.vector_info(1, elem_size: 16)
                   data_pos, len = info
                   Array(FieldNode).new(len) do |i|
                     pos = data_pos + i * 16
@@ -334,7 +334,7 @@ module Querious
                   [] of FieldNode
                 end
 
-        buffers = if info = table.vector_info(2)
+        buffers = if info = table.vector_info(2, elem_size: 16)
                     data_pos, len = info
                     Array(BufferMeta).new(len) do |i|
                       pos = data_pos + i * 16
@@ -721,6 +721,9 @@ module Querious
 
       # Reads the next encapsulated message from `io`, returning `{Message Table, body Bytes}`
       # or `nil` on clean EOS / EOF.
+      MAX_METADATA_BYTES = 64 * 1024 * 1024
+      MAX_BODY_BYTES     = 512_i64 * 1024 * 1024
+
       def read_encapsulated_message(io : IO) : {FlatBuffers::Table, Bytes}?
         first_buf = uninitialized UInt8[4]
         bytes_read = read_up_to_4(io, first_buf.to_slice)
@@ -735,19 +738,32 @@ module Querious
                    elsif first_word == 0_u32
                      return nil
                    else
+                     if first_word > Int32::MAX.to_u32
+                       raise Error.new("Invalid Arrow IPC metadata length: #{first_word}")
+                     end
                      first_word.to_i32
                    end
 
-        raise Error.new("Invalid negative Arrow IPC metadata length: #{meta_len}") if meta_len < 0
+        if meta_len < 0 || meta_len > MAX_METADATA_BYTES
+          raise Error.new("Invalid Arrow IPC metadata length: #{meta_len}")
+        end
+        if io.is_a?(IO::Memory) && meta_len > io.bytesize - io.pos
+          raise IO::EOFError.new("Arrow IPC metadata length #{meta_len} exceeds remaining buffer (#{io.bytesize - io.pos})")
+        end
 
         meta_bytes = Bytes.new(meta_len)
         io.read_fully(meta_bytes) if meta_len > 0
 
         msg_table = FlatBuffers::Table.root(meta_bytes)
         body_len = msg_table.get_i64(3, 0_i64)
-        raise Error.new("Invalid negative Arrow IPC body length: #{body_len}") if body_len < 0
+        if body_len < 0_i64 || body_len > MAX_BODY_BYTES
+          raise Error.new("Invalid Arrow IPC body length: #{body_len}")
+        end
+        if io.is_a?(IO::Memory) && body_len > (io.bytesize - io.pos).to_i64
+          raise IO::EOFError.new("Arrow IPC body length #{body_len} exceeds remaining buffer (#{io.bytesize - io.pos})")
+        end
 
-        body_bytes = if body_len > 0
+        body_bytes = if body_len > 0_i64
                        buf = Bytes.new(body_len.to_i32)
                        io.read_fully(buf)
                        buf
@@ -880,6 +896,9 @@ module Querious
         pool : Columnar::MemoryPool,
       ) : Columnar::RecordBatch
         row_count, nodes, buffers = MetadataCodec.parse_record_batch_meta(rb_table)
+        if row_count < 0_i64 || row_count > Int32::MAX.to_i64
+          raise Error.new("Invalid Arrow IPC RecordBatch row_count: #{row_count}")
+        end
         cursor = DecodeCursor.new
         cols = Array(Columnar::ColumnArray).new(schema.size)
 
@@ -1248,13 +1267,18 @@ module Querious
       end
 
       private def slice_body(body : Bytes, meta : BufferMeta) : Bytes
-        return Bytes.empty if meta.length == 0
-        off = meta.offset.to_i32
-        len = meta.length.to_i32
-        if off < 0 || len < 0 || off + len > body.size
-          raise Error.new("Arrow IPC buffer [#{off}, #{off + len}) out of bounds for body size #{body.size}")
+        return Bytes.empty if meta.length == 0_i64
+        if meta.offset < 0_i64 || meta.length < 0_i64 || meta.offset > body.size.to_i64 || meta.length > body.size.to_i64 - meta.offset
+          raise Error.new("Arrow IPC buffer [#{meta.offset}, #{meta.offset + meta.length}) out of bounds for body size #{body.size}")
         end
-        body[off, len]
+        body[meta.offset.to_i32, meta.length.to_i32]
+      end
+
+      private def validate_node_length(node : FieldNode) : Int32
+        if node.length < 0_i64 || node.length > Int32::MAX.to_i64
+          raise Error.new("Invalid Arrow IPC FieldNode length: #{node.length}")
+        end
+        node.length.to_i32
       end
 
       private def decode_validity(
@@ -1265,29 +1289,41 @@ module Querious
         pool : Columnar::MemoryPool,
       ) : Columnar::ValidityBitmap?
         return nil if buf_meta.length == 0 || null_count == 0_i64 || length == 0
-
-        raw = slice_body(body, buf_meta)
-        words = Columnar::ValidityBitmap.words_for_bits(length)
-        aligned = Columnar::AlignedBuffer.allocate(words * 8, pool: pool, zero: true)
-        copy_len = Math.min(raw.size, Columnar::ValidityBitmap.bytes_for_bits(length))
-        raw[0, copy_len].copy_to(Bytes.new(aligned.data_ptr, copy_len)) if copy_len > 0
-
-        # Mask trailing bits beyond `length` so hardware popcount is exact.
-        rem = length & 63
-        if rem > 0
-          aligned.as_ptr(UInt64)[length >> 6] &= (1_u64 << rem) - 1_u64
+        raise Error.new("Invalid Arrow IPC validity length: #{length}") if length < 0
+        if null_count > length.to_i64
+          raise Error.new("Invalid Arrow IPC null_count #{null_count} exceeds length #{length}")
         end
 
-        if null_count >= 0_i64
-          Columnar::ValidityBitmap.new(aligned, 0, length, null_count.to_i32)
-        else
-          bm = Columnar::ValidityBitmap.new(aligned, 0, length)
-          if bm.null_count == 0
-            bm.release
-            nil
-          else
-            bm
+        raw = slice_body(body, buf_meta)
+        min_bytes = Columnar::ValidityBitmap.bytes_for_bits(length)
+        if raw.size < min_bytes
+          raise Error.new("Arrow IPC validity buffer too small (#{raw.size} < #{min_bytes} for length #{length})")
+        end
+        words = Columnar::ValidityBitmap.words_for_bits(length)
+        aligned = Columnar::AlignedBuffer.allocate(words.to_i64 * 8_i64, pool: pool, zero: true)
+        begin
+          raw[0, min_bytes].copy_to(Bytes.new(aligned.data_ptr, min_bytes)) if min_bytes > 0
+
+          # Mask trailing bits beyond `length` so hardware popcount is exact.
+          rem = length & 63
+          if rem > 0
+            aligned.as_ptr(UInt64)[length >> 6] &= (1_u64 << rem) - 1_u64
           end
+
+          if null_count >= 0_i64
+            Columnar::ValidityBitmap.new(aligned, 0, length, null_count.to_i32)
+          else
+            bm = Columnar::ValidityBitmap.new(aligned, 0, length)
+            if bm.null_count == 0
+              bm.release
+              nil
+            else
+              bm
+            end
+          end
+        rescue ex
+          aligned.release
+          raise ex
         end
       end
 
@@ -1363,23 +1399,29 @@ module Querious
         node = cursor.next_node(nodes)
         val_meta = cursor.next_buffer(buffers)
         data_meta = cursor.next_buffer(buffers)
-        len = node.length.to_i32
+        len = validate_node_length(node)
 
         validity = decode_validity(val_meta, body, len, node.null_count, pool)
+        val_buf : Columnar::AlignedBuffer? = nil
         begin
           raw = slice_body(body, data_meta)
+          min_bytes = Columnar::ValidityBitmap.bytes_for_bits(len)
+          if len > 0 && raw.size < min_bytes
+            raise Error.new("Arrow IPC boolean buffer too small (#{raw.size} < #{min_bytes} for length #{len})")
+          end
           words = Columnar::ValidityBitmap.words_for_bits(len)
-          val_buf = Columnar::AlignedBuffer.allocate(words * 8, pool: pool, zero: true)
-          copy_len = Math.min(raw.size, Columnar::ValidityBitmap.bytes_for_bits(len))
-          raw[0, copy_len].copy_to(Bytes.new(val_buf.data_ptr, copy_len)) if copy_len > 0
+          vb = Columnar::AlignedBuffer.allocate(words.to_i64 * 8_i64, pool: pool, zero: true)
+          val_buf = vb
+          raw[0, min_bytes].copy_to(Bytes.new(vb.data_ptr, min_bytes)) if min_bytes > 0
 
           rem = len & 63
           if rem > 0
-            val_buf.as_ptr(UInt64)[len >> 6] &= (1_u64 << rem) - 1_u64
+            vb.as_ptr(UInt64)[len >> 6] &= (1_u64 << rem) - 1_u64
           end
 
-          Columnar::BooleanArray.new(Columnar::ValidityBitmap.new(val_buf, 0, len), validity, len)
+          Columnar::BooleanArray.new(Columnar::ValidityBitmap.new(vb, 0, len), validity, len)
         rescue ex
+          val_buf.try(&.release)
           validity.try(&.release)
           raise ex
         end
@@ -1397,17 +1439,22 @@ module Querious
         node = cursor.next_node(nodes)
         val_meta = cursor.next_buffer(buffers)
         data_meta = cursor.next_buffer(buffers)
-        len = node.length.to_i32
+        len = validate_node_length(node)
 
         validity = decode_validity(val_meta, body, len, node.null_count, pool)
+        val_buf : Columnar::AlignedBuffer? = nil
         begin
           raw = slice_body(body, data_meta)
-          needed = len * sizeof(T)
-          val_buf = Columnar::AlignedBuffer.allocate(needed, pool: pool, zero: true)
-          copy_len = Math.min(raw.size, needed)
-          raw[0, copy_len].copy_to(Bytes.new(val_buf.data_ptr, copy_len)) if copy_len > 0
-          Columnar::PrimitiveArray(T).new(val_buf, len, validity, dt)
+          needed = len.to_i64 * sizeof(T).to_i64
+          if needed > raw.size.to_i64
+            raise Error.new("Arrow IPC primitive buffer too small (#{raw.size} < #{needed} for length #{len})")
+          end
+          vb = Columnar::AlignedBuffer.allocate(needed, pool: pool, zero: true)
+          val_buf = vb
+          raw[0, needed.to_i32].copy_to(Bytes.new(vb.data_ptr, needed.to_i32)) if needed > 0_i64
+          Columnar::PrimitiveArray(T).new(vb, len, validity, dt)
         rescue ex
+          val_buf.try(&.release)
           validity.try(&.release)
           raise ex
         end
@@ -1424,13 +1471,19 @@ module Querious
         val_meta = cursor.next_buffer(buffers)
         off_meta = cursor.next_buffer(buffers)
         data_meta = cursor.next_buffer(buffers)
-        len = node.length.to_i32
+        len = validate_node_length(node)
 
         val_bytes = (val_meta.length > 0 && node.null_count != 0_i64) ? slice_body(body, val_meta) : Bytes.empty
+        if !val_bytes.empty? && val_bytes.size < Columnar::ValidityBitmap.bytes_for_bits(len)
+          raise Error.new("Arrow IPC Utf8 validity buffer too small (#{val_bytes.size} for length #{len})")
+        end
         off_bytes = slice_body(body, off_meta)
         data_bytes = slice_body(body, data_meta)
 
-        is_large_offsets = len > 0 && off_bytes.size == (len + 1) * 8
+        if len > 0 && off_bytes.size.to_i64 < (len.to_i64 + 1_i64) * 4_i64
+          raise Error.new("Arrow IPC Utf8 offsets buffer too small (#{off_bytes.size} for length #{len})")
+        end
+        is_large_offsets = len > 0 && off_bytes.size.to_i64 == (len.to_i64 + 1_i64) * 8_i64
         builder = Columnar::Utf8ViewArrayBuilder.new(len, pool: pool)
         begin
           len.times do |i|
@@ -1493,17 +1546,22 @@ module Querious
         node = cursor.next_node(nodes)
         val_meta = cursor.next_buffer(buffers)
         data_meta = cursor.next_buffer(buffers)
-        len = node.length.to_i32
+        len = validate_node_length(node)
 
         validity = decode_validity(val_meta, body, len, node.null_count, pool)
+        val_buf : Columnar::AlignedBuffer? = nil
         begin
           raw = slice_body(body, data_meta)
-          needed = len * SchemaEvolution::Decimal128NullArray::BYTE_WIDTH
-          val_buf = Columnar::AlignedBuffer.allocate(needed, pool: pool, zero: true)
-          copy_len = Math.min(raw.size, needed)
-          raw[0, copy_len].copy_to(Bytes.new(val_buf.data_ptr, copy_len)) if copy_len > 0
-          SchemaEvolution::Decimal128NullArray.new(val_buf, len, validity, dt)
+          needed = len.to_i64 * SchemaEvolution::Decimal128NullArray::BYTE_WIDTH.to_i64
+          if needed > raw.size.to_i64
+            raise Error.new("Arrow IPC Decimal128 buffer too small (#{raw.size} < #{needed} for length #{len})")
+          end
+          vb = Columnar::AlignedBuffer.allocate(needed, pool: pool, zero: true)
+          val_buf = vb
+          raw[0, needed.to_i32].copy_to(Bytes.new(vb.data_ptr, needed.to_i32)) if needed > 0_i64
+          SchemaEvolution::Decimal128NullArray.new(vb, len, validity, dt)
         rescue ex
+          val_buf.try(&.release)
           validity.try(&.release)
           raise ex
         end
@@ -1520,17 +1578,20 @@ module Querious
         node = cursor.next_node(nodes)
         val_meta = cursor.next_buffer(buffers)
         off_meta = cursor.next_buffer(buffers)
-        len = node.length.to_i32
+        len = validate_node_length(node)
 
         validity = decode_validity(val_meta, body, len, node.null_count, pool)
         off_buf : Columnar::AlignedBuffer? = nil
         entries : Columnar::StructArray? = nil
         begin
           raw_off = slice_body(body, off_meta)
-          needed = (len + 1) * 4
+          needed = (len.to_i64 + 1_i64) * 4_i64
+          if len > 0 && raw_off.size.to_i64 < needed
+            raise Error.new("Arrow IPC Map offsets buffer too small (#{raw_off.size} < #{needed} for length #{len})")
+          end
           ob = Columnar::AlignedBuffer.allocate(needed, pool: pool, zero: true)
           off_buf = ob
-          copy_len = Math.min(raw_off.size, needed)
+          copy_len = Math.min(raw_off.size, needed.to_i32)
           raw_off[0, copy_len].copy_to(Bytes.new(ob.data_ptr, copy_len)) if copy_len > 0
 
           entries_dt = Columnar::DataType.struct_type([
@@ -1559,17 +1620,20 @@ module Querious
         node = cursor.next_node(nodes)
         val_meta = cursor.next_buffer(buffers)
         off_meta = cursor.next_buffer(buffers)
-        len = node.length.to_i32
+        len = validate_node_length(node)
 
         validity = decode_validity(val_meta, body, len, node.null_count, pool)
         off_buf : Columnar::AlignedBuffer? = nil
         child : Columnar::ColumnArray? = nil
         begin
           raw_off = slice_body(body, off_meta)
-          needed = (len + 1) * 4
+          needed = (len.to_i64 + 1_i64) * 4_i64
+          if len > 0 && raw_off.size.to_i64 < needed
+            raise Error.new("Arrow IPC List offsets buffer too small (#{raw_off.size} < #{needed} for length #{len})")
+          end
           ob = Columnar::AlignedBuffer.allocate(needed, pool: pool, zero: true)
           off_buf = ob
-          copy_len = Math.min(raw_off.size, needed)
+          copy_len = Math.min(raw_off.size, needed.to_i32)
           raw_off[0, copy_len].copy_to(Bytes.new(ob.data_ptr, copy_len)) if copy_len > 0
 
           ch = decode_column(dt.list_element_type, cursor, nodes, buffers, body, pool)
