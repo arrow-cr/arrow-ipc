@@ -1010,9 +1010,9 @@ module Querious
           encode_primitive(col, nodes, buffers, chunks, body_offset)
         when Columnar::Float64Array
           encode_primitive(col, nodes, buffers, chunks, body_offset)
-        when Columnar::Utf8ViewArray
+        when Columnar::Utf8ViewArray, Columnar::BinaryViewArray
           encode_utf8_as_arrow_utf8(col, nodes, buffers, chunks, body_offset)
-        when Columnar::ListArray
+        when Columnar::ListArray, Columnar::MapArray
           nodes << FieldNode.new(col.length.to_i64, col.null_count.to_i64)
           body_offset = push_validity(col, buffers, chunks, body_offset)
 
@@ -1048,14 +1048,14 @@ module Querious
             body_offset = encode_column(child, nodes, buffers, chunks, body_offset, temp_arrays, pool)
           end
           body_offset
-        when SchemaEvolution::NullColumnArray
+        when Columnar::NullColumnArray, SchemaEvolution::NullColumnArray
           # Arrow IPC Null layout: 1 FieldNode, 0 Buffers.
           nodes << FieldNode.new(col.length.to_i64, col.length.to_i64)
           body_offset
-        when SchemaEvolution::Decimal128NullArray
+        when Columnar::Decimal128Array, SchemaEvolution::Decimal128NullArray
           nodes << FieldNode.new(col.length.to_i64, col.null_count.to_i64)
           body_offset = push_validity(col, buffers, chunks, body_offset)
-          byte_len = col.length * SchemaEvolution::Decimal128NullArray::BYTE_WIDTH
+          byte_len = col.length * 16
           val_bytes = byte_len > 0 ? Bytes.new(col.values.data_ptr, byte_len) : Bytes.empty
           push_buffer(val_bytes, buffers, chunks, body_offset)
         when Columnar::DictionaryArray
@@ -1096,7 +1096,7 @@ module Querious
       end
 
       private def encode_utf8_as_arrow_utf8(
-        col : Columnar::Utf8ViewArray,
+        col : Columnar::Utf8ViewArray | Columnar::BinaryViewArray,
         nodes : Array(FieldNode),
         buffers : Array(BufferMeta),
         chunks : Array(Bytes),
@@ -1185,15 +1185,29 @@ module Querious
             builder.release
             raise ex
           end
-        when SchemaEvolution::NullColumnArray
-          SchemaEvolution::NullColumnArray.new(len)
-        when SchemaEvolution::Decimal128NullArray
-          bw = SchemaEvolution::Decimal128NullArray::BYTE_WIDTH
+        when Columnar::BinaryViewArray
+          builder = Columnar::BinaryViewArrayBuilder.new(len, pool: pool)
+          begin
+            if is_null
+              len.times { builder.append_null }
+            else
+              bytes = val.raw_bytes(0)
+              len.times { builder.append_bytes(bytes) }
+            end
+            builder.finish
+          rescue ex
+            builder.release
+            raise ex
+          end
+        when Columnar::NullColumnArray, SchemaEvolution::NullColumnArray
+          Columnar::NullColumnArray.new(len)
+        when Columnar::Decimal128Array, SchemaEvolution::Decimal128NullArray
+          bw = 16
           if is_null
             buf = Columnar::AlignedBuffer.allocate(len.to_i64 * bw, pool: pool, zero: true)
             begin
               bm = len > 0 ? Columnar::ValidityBitmap.new_filled(len, false, pool: pool) : nil
-              SchemaEvolution::Decimal128NullArray.new(buf, len, bm, val.data_type)
+              Columnar::Decimal128Array.new(buf, len, bm, val.data_type)
             rescue ex
               buf.release
               raise ex
@@ -1202,7 +1216,7 @@ module Querious
             buf = Columnar::AlignedBuffer.allocate(len.to_i64 * bw, pool: pool, zero: false)
             src = Bytes.new(val.values.data_ptr, bw)
             len.times { |i| src.copy_to(Bytes.new(buf.data_ptr + i * bw, bw)) }
-            SchemaEvolution::Decimal128NullArray.new(buf, len, nil, val.data_type)
+            Columnar::Decimal128Array.new(buf, len, nil, val.data_type)
           end
         else
           raise UnsupportedError.new("Arrow IPC cannot materialize ConstantArray wrapping #{val.class}")
