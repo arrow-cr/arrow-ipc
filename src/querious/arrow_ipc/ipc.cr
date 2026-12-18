@@ -791,7 +791,7 @@ module Querious
                      bytes[8, meta_len]
                    elsif first_word > 0_u32 &&
                          (4_i64 + first_word.to_i64 == bytes.size.to_i64 ||
-                          4_i64 + first_word.to_i64 + 8_i64 == bytes.size.to_i64)
+                         4_i64 + first_word.to_i64 + 8_i64 == bytes.size.to_i64)
                      # Legacy IPC v4 length-prefixed Message (optionally followed by 8-byte EOS)
                      bytes[4, first_word.to_i32]
                    else
