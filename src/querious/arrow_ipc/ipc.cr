@@ -347,6 +347,17 @@ module Querious
         {row_count, nodes, buffers}
       end
 
+      def parse_variadic_buffer_counts(table : FlatBuffers::Table) : Array(Int64)
+        if info = table.vector_info(4, elem_size: 8)
+          data_pos, len = info
+          Array(Int64).new(len) do |i|
+            table.read_i64(data_pos + i * 8)
+          end
+        else
+          [] of Int64
+        end
+      end
+
       private def build_schema(fb : FlatBuffers::Builder, schema : Columnar::Schema) : UInt32
         field_offsets = schema.fields.map { |f| build_field(fb, f) }
         fields_vec = fb.create_offset_vector(field_offsets)
@@ -896,10 +907,11 @@ module Querious
         pool : Columnar::MemoryPool,
       ) : Columnar::RecordBatch
         row_count, nodes, buffers = MetadataCodec.parse_record_batch_meta(rb_table)
+        variadic_counts = MetadataCodec.parse_variadic_buffer_counts(rb_table)
         if row_count < 0_i64 || row_count > Int32::MAX.to_i64
           raise Error.new("Invalid Arrow IPC RecordBatch row_count: #{row_count}")
         end
-        cursor = DecodeCursor.new
+        cursor = DecodeCursor.new(variadic_counts)
         cols = Array(Columnar::ColumnArray).new(schema.size)
 
         begin
@@ -916,6 +928,24 @@ module Querious
       private class DecodeCursor
         property node_idx : Int32 = 0
         property buf_idx : Int32 = 0
+        property variadic_idx : Int32 = 0
+        getter variadic_counts : Array(Int64)
+
+        def initialize(@variadic_counts : Array(Int64) = [] of Int64)
+        end
+
+        def has_variadic? : Bool
+          @variadic_idx < @variadic_counts.size
+        end
+
+        def next_variadic : Int64
+          if @variadic_idx >= @variadic_counts.size
+            raise Error.new("Arrow IPC RecordBatch missing variadicBufferCounts at index #{@variadic_idx}")
+          end
+          c = @variadic_counts[@variadic_idx]
+          @variadic_idx += 1
+          c
+        end
 
         def next_node(nodes : Array(FieldNode)) : FieldNode
           if @node_idx >= nodes.size
@@ -1469,15 +1499,22 @@ module Querious
       ) : Columnar::Utf8ViewArray
         node = cursor.next_node(nodes)
         val_meta = cursor.next_buffer(buffers)
-        off_meta = cursor.next_buffer(buffers)
-        data_meta = cursor.next_buffer(buffers)
+        second_meta = cursor.next_buffer(buffers)
         len = validate_node_length(node)
+
+        # Native Arrow Utf8View / BinaryView layout (variadicBufferCounts present):
+        # [validity, views (len * 16 bytes), data_buf_0, ..., data_buf_(n-1)]
+        if cursor.has_variadic? && (len == 0 ? second_meta.length == 0_i64 : second_meta.length == len.to_i64 * 16_i64)
+          return decode_native_utf8_view(node, val_meta, second_meta, len, cursor, buffers, body, pool)
+        end
+
+        data_meta = cursor.next_buffer(buffers)
 
         val_bytes = (val_meta.length > 0 && node.null_count != 0_i64) ? slice_body(body, val_meta) : Bytes.empty
         if !val_bytes.empty? && val_bytes.size < Columnar::ValidityBitmap.bytes_for_bits(len)
           raise Error.new("Arrow IPC Utf8 validity buffer too small (#{val_bytes.size} for length #{len})")
         end
-        off_bytes = slice_body(body, off_meta)
+        off_bytes = slice_body(body, second_meta)
         data_bytes = slice_body(body, data_meta)
 
         if len > 0 && off_bytes.size.to_i64 < (len.to_i64 + 1_i64) * 4_i64
@@ -1511,6 +1548,71 @@ module Querious
           builder.finish
         rescue ex
           builder.release
+          raise ex
+        end
+      end
+
+      private def decode_native_utf8_view(
+        node : FieldNode,
+        val_meta : BufferMeta,
+        views_meta : BufferMeta,
+        len : Int32,
+        cursor : DecodeCursor,
+        buffers : Array(BufferMeta),
+        body : Bytes,
+        pool : Columnar::MemoryPool,
+      ) : Columnar::Utf8ViewArray
+        n_variadic = cursor.next_variadic
+        if n_variadic < 0_i64 || n_variadic > 100_000_i64
+          raise Error.new("Invalid Arrow IPC variadic buffer count: #{n_variadic}")
+        end
+
+        validity : Columnar::ValidityBitmap? = nil
+        views_buf : Columnar::AlignedBuffer? = nil
+        data_bufs = Array(Columnar::AlignedBuffer).new(n_variadic.to_i32)
+
+        begin
+          validity = decode_validity(val_meta, body, len, node.null_count, pool)
+
+          views_bytes_needed = len.to_i64 * 16_i64
+          views_raw = slice_body(body, views_meta)
+          if views_raw.size.to_i64 < views_bytes_needed
+            raise Error.new("Arrow IPC Utf8View views buffer too small (#{views_raw.size} < #{views_bytes_needed})")
+          end
+          vb = Columnar::AlignedBuffer.allocate(views_bytes_needed, pool: pool, zero: true)
+          views_buf = vb
+          views_raw[0, views_bytes_needed.to_i32].copy_to(Bytes.new(vb.data_ptr, views_bytes_needed.to_i32)) if views_bytes_needed > 0_i64
+
+          n_variadic.to_i32.times do
+            dm = cursor.next_buffer(buffers)
+            raw = slice_body(body, dm)
+            ab = Columnar::AlignedBuffer.allocate(raw.size.to_i64, pool: pool, zero: false)
+            raw.copy_to(Bytes.new(ab.data_ptr, raw.size)) if raw.size > 0
+            data_bufs << ab
+          end
+
+          # Validate out-of-line view pointers against data buffer bounds.
+          vptr = vb.as_ptr(Columnar::StringView)
+          len.times do |i|
+            next if validity && !validity.valid?(i)
+            v = vptr[i]
+            if v.length < 0
+              raise Error.new("Arrow IPC Utf8View negative string length #{v.length} at row #{i}")
+            end
+            unless v.inline?
+              bi = v.buffer_index
+              off = v.buffer_offset
+              if bi < 0 || bi >= data_bufs.size || off < 0 || off.to_i64 + v.length.to_i64 > data_bufs[bi].size
+                raise Error.new("Arrow IPC Utf8View out-of-bounds view (buf=#{bi}, off=#{off}, len=#{v.length}) at row #{i}")
+              end
+            end
+          end
+
+          Columnar::Utf8ViewArray.new(vb, data_bufs, len, validity)
+        rescue ex
+          data_bufs.each(&.release)
+          views_buf.try(&.release)
+          validity.try(&.release)
           raise ex
         end
       end
