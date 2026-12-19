@@ -14,6 +14,7 @@ module Querious
         @nested : Bool = false
         @object_start : UInt32 = 0_u32
         @vtable : Array(UInt32) = [] of UInt32
+        @vtable_entries : Array(UInt16) = [] of UInt16
         @vtables : Array(UInt32) = [] of UInt32
         @vector_num_elems : Int32 = 0
         @finished : Bool = false
@@ -25,6 +26,18 @@ module Querious
           cap = initial_size < 16 ? 16 : initial_size
           @buf = Bytes.new(cap, 0_u8)
           @head = cap
+        end
+
+        # Creates a builder backed by an existing scratch buffer (e.g., stack-allocated).
+        # Transparently grows to a heap buffer if more space is required.
+        def initialize(buffer : Bytes)
+          if buffer.size < 16
+            @buf = Bytes.new(16, 0_u8)
+            @head = 16
+          else
+            @buf = buffer
+            @head = buffer.size
+          end
         end
 
         # Current offset from the end of the internal buffer.
@@ -70,49 +83,81 @@ module Querious
         @[AlwaysInline]
         def place_u16(v : UInt16) : Nil
           @head -= 2
-          IO::ByteFormat::LittleEndian.encode(v, @buf[@head, 2])
+          {% unless flag?(:big_endian) %}
+            Intrinsics.memcpy((@buf.to_unsafe + @head).as(Void*), pointerof(v).as(Void*), 2_u64, false)
+          {% else %}
+            IO::ByteFormat::LittleEndian.encode(v, @buf[@head, 2])
+          {% end %}
         end
 
         @[AlwaysInline]
         def place_i16(v : Int16) : Nil
           @head -= 2
-          IO::ByteFormat::LittleEndian.encode(v, @buf[@head, 2])
+          {% unless flag?(:big_endian) %}
+            Intrinsics.memcpy((@buf.to_unsafe + @head).as(Void*), pointerof(v).as(Void*), 2_u64, false)
+          {% else %}
+            IO::ByteFormat::LittleEndian.encode(v, @buf[@head, 2])
+          {% end %}
         end
 
         @[AlwaysInline]
         def place_u32(v : UInt32) : Nil
           @head -= 4
-          IO::ByteFormat::LittleEndian.encode(v, @buf[@head, 4])
+          {% unless flag?(:big_endian) %}
+            Intrinsics.memcpy((@buf.to_unsafe + @head).as(Void*), pointerof(v).as(Void*), 4_u64, false)
+          {% else %}
+            IO::ByteFormat::LittleEndian.encode(v, @buf[@head, 4])
+          {% end %}
         end
 
         @[AlwaysInline]
         def place_i32(v : Int32) : Nil
           @head -= 4
-          IO::ByteFormat::LittleEndian.encode(v, @buf[@head, 4])
+          {% unless flag?(:big_endian) %}
+            Intrinsics.memcpy((@buf.to_unsafe + @head).as(Void*), pointerof(v).as(Void*), 4_u64, false)
+          {% else %}
+            IO::ByteFormat::LittleEndian.encode(v, @buf[@head, 4])
+          {% end %}
         end
 
         @[AlwaysInline]
         def place_u64(v : UInt64) : Nil
           @head -= 8
-          IO::ByteFormat::LittleEndian.encode(v, @buf[@head, 8])
+          {% unless flag?(:big_endian) %}
+            Intrinsics.memcpy((@buf.to_unsafe + @head).as(Void*), pointerof(v).as(Void*), 8_u64, false)
+          {% else %}
+            IO::ByteFormat::LittleEndian.encode(v, @buf[@head, 8])
+          {% end %}
         end
 
         @[AlwaysInline]
         def place_i64(v : Int64) : Nil
           @head -= 8
-          IO::ByteFormat::LittleEndian.encode(v, @buf[@head, 8])
+          {% unless flag?(:big_endian) %}
+            Intrinsics.memcpy((@buf.to_unsafe + @head).as(Void*), pointerof(v).as(Void*), 8_u64, false)
+          {% else %}
+            IO::ByteFormat::LittleEndian.encode(v, @buf[@head, 8])
+          {% end %}
         end
 
         @[AlwaysInline]
         def place_f32(v : Float32) : Nil
           @head -= 4
-          IO::ByteFormat::LittleEndian.encode(v, @buf[@head, 4])
+          {% unless flag?(:big_endian) %}
+            Intrinsics.memcpy((@buf.to_unsafe + @head).as(Void*), pointerof(v).as(Void*), 4_u64, false)
+          {% else %}
+            IO::ByteFormat::LittleEndian.encode(v, @buf[@head, 4])
+          {% end %}
         end
 
         @[AlwaysInline]
         def place_f64(v : Float64) : Nil
           @head -= 8
-          IO::ByteFormat::LittleEndian.encode(v, @buf[@head, 8])
+          {% unless flag?(:big_endian) %}
+            Intrinsics.memcpy((@buf.to_unsafe + @head).as(Void*), pointerof(v).as(Void*), 8_u64, false)
+          {% else %}
+            IO::ByteFormat::LittleEndian.encode(v, @buf[@head, 8])
+          {% end %}
         end
 
         # Places a relative forward `uoffset_t` pointing to `target_offset`.
@@ -187,7 +232,8 @@ module Querious
         def start_object(num_fields : Int32) : Nil
           raise Error.new("FlatBuffers::Builder cannot nest objects") if @nested
           @nested = true
-          @vtable = Array(UInt32).new(num_fields, 0_u32)
+          @vtable.clear
+          num_fields.times { @vtable << 0_u32 }
           @object_start = current_offset
         end
 
@@ -309,9 +355,11 @@ module Querious
           vtable_size = (4 + trimmed_len * 2).to_u16
           object_size = (vtableloc - @object_start).to_u16
 
-          entries = Array(UInt16).new(trimmed_len) do |i|
+          entries = @vtable_entries
+          entries.clear
+          trimmed_len.times do |i|
             off = @vtable[i]
-            off == 0_u32 ? 0_u16 : (vtableloc - off).to_u16
+            entries << (off == 0_u32 ? 0_u16 : (vtableloc - off).to_u16)
           end
 
           # Check if an identical vtable was already emitted
@@ -407,6 +455,15 @@ module Querious
           place_uoffset(root_table)
           @finished = true
           finished_bytes
+        end
+
+        # Finishes the Flatbuffer and returns a zero-copy slice aliasing the
+        # builder's backing buffer.
+        def finish_slice(root_table : UInt32) : Bytes
+          prep(@minalign, 4)
+          place_uoffset(root_table)
+          @finished = true
+          @buf[@head, @buf.size - @head]
         end
 
         def finished_bytes : Bytes

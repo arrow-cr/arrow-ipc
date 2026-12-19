@@ -18,6 +18,7 @@ module Querious
     extend self
 
     CONTINUATION_MARKER = 0xFFFFFFFF_u32
+    EOS_MARKER          = Bytes[0xFF_u8, 0xFF_u8, 0xFF_u8, 0xFF_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8]
     FILE_MAGIC          = Bytes[0x41_u8, 0x52_u8, 0x52_u8, 0x4F_u8, 0x57_u8, 0x31_u8]
     FILE_HEADER_MAGIC   = Bytes[0x41_u8, 0x52_u8, 0x52_u8, 0x4F_u8, 0x57_u8, 0x31_u8, 0x00_u8, 0x00_u8]
     ZERO_PADDING_8      = Bytes[0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8]
@@ -239,11 +240,36 @@ module Querious
         body_length : Int64,
       ) : Bytes
         fb = FlatBuffers::Builder.new(256 + nodes.size * 16 + buffers.size * 16)
+        msg_off = build_record_batch_message(fb, row_count, nodes, buffers, body_length)
+        fb.finish(msg_off)
+      end
 
+      # Encodes a `Message(RecordBatch)` Flatbuffer into a caller-supplied scratch buffer
+      # (transparently growing onto the heap if `scratch` is too small) and returns a
+      # zero-copy slice of the finished Flatbuffer.
+      def encode_record_batch_message_into(
+        scratch : Bytes,
+        row_count : Int64,
+        nodes : Array(FieldNode),
+        buffers : Array(BufferMeta),
+        body_length : Int64,
+      ) : Bytes
+        fb = FlatBuffers::Builder.new(scratch)
+        msg_off = build_record_batch_message(fb, row_count, nodes, buffers, body_length)
+        fb.finish_slice(msg_off)
+      end
+
+      private def build_record_batch_message(
+        fb : FlatBuffers::Builder,
+        row_count : Int64,
+        nodes : Array(FieldNode),
+        buffers : Array(BufferMeta),
+        body_length : Int64,
+      ) : UInt32
         # Build buffers vector (Buffer struct: 16 bytes, align 8)
         fb.start_vector(16, buffers.size, 8)
         (buffers.size - 1).downto(0) do |i|
-          b = buffers[i]
+          b = buffers.to_unsafe[i]
           fb.place_i64(b.length)
           fb.place_i64(b.offset)
         end
@@ -252,7 +278,7 @@ module Querious
         # Build nodes vector (FieldNode struct: 16 bytes, align 8)
         fb.start_vector(16, nodes.size, 8)
         (nodes.size - 1).downto(0) do |i|
-          n = nodes[i]
+          n = nodes.to_unsafe[i]
           fb.place_i64(n.null_count)
           fb.place_i64(n.length)
         end
@@ -271,9 +297,7 @@ module Querious
         fb.add_u8(1, MESSAGE_HEADER_RECORD_BATCH, 0_u8)
         fb.add_uoffset(2, rb_off)
         fb.add_i64(3, body_length, 0_i64)
-        msg_off = fb.end_object
-
-        fb.finish(msg_off)
+        fb.end_object
       end
 
       def encode_footer(
@@ -703,19 +727,26 @@ module Querious
         padded_fb_len = ArrowIpc.align8(fb_bytes.size.to_i64).to_i32
         fb_pad = padded_fb_len - fb_bytes.size
 
-        io.write_bytes(CONTINUATION_MARKER, IO::ByteFormat::LittleEndian)
-        io.write_bytes(padded_fb_len, IO::ByteFormat::LittleEndian)
+        header = uninitialized UInt8[8]
+        IO::ByteFormat::LittleEndian.encode(CONTINUATION_MARKER, header.to_slice[0, 4])
+        IO::ByteFormat::LittleEndian.encode(padded_fb_len, header.to_slice[4, 4])
+        io.write(header.to_slice)
         io.write(fb_bytes) if fb_bytes.size > 0
         io.write(ZERO_PADDING_8[0, fb_pad]) if fb_pad > 0
 
         written_body = 0_i64
         body_chunks.each do |chunk|
-          next if chunk.empty?
+          sz = chunk.size
+          next if sz == 0
           io.write(chunk)
-          padded = ArrowIpc.align8(chunk.size.to_i64)
-          pad = (padded - chunk.size.to_i64).to_i32
-          io.write(ZERO_PADDING_8[0, pad]) if pad > 0
-          written_body += padded
+          rem = sz & 7
+          if rem != 0
+            pad = 8 - rem
+            io.write(ZERO_PADDING_8[0, pad])
+            written_body += sz.to_i64 + pad.to_i64
+          else
+            written_body += sz.to_i64
+          end
         end
 
         if written_body != body_length
@@ -726,8 +757,7 @@ module Querious
       end
 
       def write_eos(io : IO) : Nil
-        io.write_bytes(CONTINUATION_MARKER, IO::ByteFormat::LittleEndian)
-        io.write_bytes(0_i32, IO::ByteFormat::LittleEndian)
+        io.write(EOS_MARKER)
       end
 
       # Reads the next encapsulated message from `io`, returning `{Message Table, body Bytes}`
@@ -762,8 +792,15 @@ module Querious
           raise IO::EOFError.new("Arrow IPC metadata length #{meta_len} exceeds remaining buffer (#{io.bytesize - io.pos})")
         end
 
-        meta_bytes = Bytes.new(meta_len)
-        io.read_fully(meta_bytes) if meta_len > 0
+        meta_bytes = if io.is_a?(IO::Memory) && !io.writable?
+                       slice = meta_len > 0 ? io.to_slice[io.pos, meta_len] : Bytes.empty
+                       io.pos += meta_len
+                       slice
+                     else
+                       buf = Bytes.new(meta_len)
+                       io.read_fully(buf) if meta_len > 0
+                       buf
+                     end
 
         msg_table = FlatBuffers::Table.root(meta_bytes)
         body_len = msg_table.get_i64(3, 0_i64)
@@ -775,9 +812,16 @@ module Querious
         end
 
         body_bytes = if body_len > 0_i64
-                       buf = Bytes.new(body_len.to_i32)
-                       io.read_fully(buf)
-                       buf
+                       blen = body_len.to_i32
+                       if io.is_a?(IO::Memory) && !io.writable?
+                         slice = io.to_slice[io.pos, blen]
+                         io.pos += blen
+                         slice
+                       else
+                         buf = Bytes.new(blen)
+                         io.read_fully(buf)
+                         buf
+                       end
                      else
                        Bytes.empty
                      end
@@ -823,15 +867,17 @@ module Querious
         dense = batch.filtered? ? Columnar::Kernels.compact(batch, pool) : nil
         target = dense || batch
         temp_arrays = [] of Columnar::ColumnArray
+        temp_buffers = [] of Columnar::AlignedBuffer
 
         begin
-          nodes = [] of FieldNode
-          buffers = [] of BufferMeta
-          chunks = [] of Bytes
+          col_count = target.columns.size
+          nodes = Array(FieldNode).new(col_count)
+          buffers = Array(BufferMeta).new(col_count * 3)
+          chunks = Array(Bytes).new(col_count * 3)
           body_offset = 0_i64
 
           target.columns.each do |col|
-            body_offset = encode_column(col, nodes, buffers, chunks, body_offset, temp_arrays, pool)
+            body_offset = encode_column(col, nodes, buffers, chunks, body_offset, temp_arrays, temp_buffers, pool)
           end
 
           fb_bytes = MetadataCodec.encode_record_batch_message(
@@ -843,11 +889,13 @@ module Querious
 
           body = if body_offset > 0_i64
                    buf = Bytes.new(body_offset.to_i32, 0_u8)
+                   dst_ptr = buf.to_unsafe
                    pos = 0_i64
                    chunks.each do |chunk|
-                     next if chunk.empty?
-                     chunk.copy_to(buf[pos.to_i32, chunk.size])
-                     pos += ArrowIpc.align8(chunk.size.to_i64)
+                     sz = chunk.size
+                     next if sz == 0
+                     Intrinsics.memcpy((dst_ptr + pos).as(Void*), chunk.to_unsafe.as(Void*), sz.to_u64, false)
+                     pos += ArrowIpc.align8(sz.to_i64)
                    end
                    if pos != body_offset
                      raise Error.new("Arrow IPC body length mismatch: wrote #{pos}, expected #{body_offset}")
@@ -859,6 +907,7 @@ module Querious
 
           {fb_bytes, body}
         ensure
+          temp_buffers.each(&.release)
           temp_arrays.each(&.release)
           dense.try(&.release)
         end
@@ -874,18 +923,22 @@ module Querious
         dense = batch.filtered? ? Columnar::Kernels.compact(batch, pool) : nil
         target = dense || batch
         temp_arrays = [] of Columnar::ColumnArray
+        temp_buffers = [] of Columnar::AlignedBuffer
 
         begin
-          nodes = [] of FieldNode
-          buffers = [] of BufferMeta
-          chunks = [] of Bytes
+          col_count = target.columns.size
+          nodes = Array(FieldNode).new(col_count)
+          buffers = Array(BufferMeta).new(col_count * 3)
+          chunks = Array(Bytes).new(col_count * 3)
           body_offset = 0_i64
 
           target.columns.each do |col|
-            body_offset = encode_column(col, nodes, buffers, chunks, body_offset, temp_arrays, pool)
+            body_offset = encode_column(col, nodes, buffers, chunks, body_offset, temp_arrays, temp_buffers, pool)
           end
 
-          fb_bytes = MetadataCodec.encode_record_batch_message(
+          stack_fb = uninitialized UInt8[2048]
+          fb_bytes = MetadataCodec.encode_record_batch_message_into(
+            stack_fb.to_slice,
             target.row_count.to_i64,
             nodes,
             buffers,
@@ -894,6 +947,7 @@ module Querious
 
           write_encapsulated_message(io, fb_bytes, chunks, body_offset)
         ensure
+          temp_buffers.each(&.release)
           temp_arrays.each(&.release)
           dense.try(&.release)
         end
@@ -991,18 +1045,40 @@ module Querious
         end
       end
 
-      private def extract_bitmap_bytes(bm : Columnar::ValidityBitmap) : Bytes
+      private def extract_bitmap_bytes(
+        bm : Columnar::ValidityBitmap,
+        temp_buffers : Array(Columnar::AlignedBuffer),
+        pool : Columnar::MemoryPool,
+      ) : Bytes
         byte_len = Columnar::ValidityBitmap.bytes_for_bits(bm.length)
         return Bytes.empty if byte_len == 0
 
-        if bm.bit_offset == 0
-          Bytes.new(bm.buffer.data_ptr, byte_len)
+        bit_off = bm.bit_offset
+        if (bit_off & 7) == 0
+          Bytes.new(bm.buffer.data_ptr + (bit_off >> 3), byte_len)
         else
-          out = Bytes.new(byte_len, 0_u8)
-          bm.length.times do |i|
-            out[i >> 3] |= (1_u8 << (i & 7)) if bm.valid?(i)
+          buf = Columnar::AlignedBuffer.allocate(byte_len.to_i64, pool: pool, zero: false)
+          temp_buffers << buf
+          src_byte_off = bit_off >> 3
+          src_total_bytes = Columnar::ValidityBitmap.bytes_for_bits(bit_off + bm.length)
+          src = bm.buffer.data_ptr + src_byte_off
+          dst = buf.data_ptr
+          shift = bit_off & 7
+          inv_shift = 8 - shift
+
+          i = 0
+          while i < byte_len
+            lo = src[i] >> shift
+            hi = (src_byte_off + i + 1 < src_total_bytes) ? (src[i + 1] << inv_shift) : 0_u8
+            dst[i] = lo | hi
+            i += 1
           end
-          out
+
+          rem = bm.length & 7
+          if rem > 0
+            dst[byte_len - 1] &= ((1_u8 << rem) - 1_u8)
+          end
+          buf.to_slice
         end
       end
 
@@ -1011,9 +1087,11 @@ module Querious
         buffers : Array(BufferMeta),
         chunks : Array(Bytes),
         body_offset : Int64,
+        temp_buffers : Array(Columnar::AlignedBuffer),
+        pool : Columnar::MemoryPool,
       ) : Int64
         if (v = col.validity) && col.null_count > 0
-          push_buffer(extract_bitmap_bytes(v), buffers, chunks, body_offset)
+          push_buffer(extract_bitmap_bytes(v, temp_buffers, pool), buffers, chunks, body_offset)
         else
           push_buffer(Bytes.empty, buffers, chunks, body_offset)
         end
@@ -1026,59 +1104,72 @@ module Querious
         chunks : Array(Bytes),
         body_offset : Int64,
         temp_arrays : Array(Columnar::ColumnArray),
+        temp_buffers : Array(Columnar::AlignedBuffer),
         pool : Columnar::MemoryPool,
       ) : Int64
         if col.is_a?(Columnar::ConstantArray)
           mat = materialize_constant(col, pool)
           temp_arrays << mat
-          return encode_column(mat, nodes, buffers, chunks, body_offset, temp_arrays, pool)
+          return encode_column(mat, nodes, buffers, chunks, body_offset, temp_arrays, temp_buffers, pool)
         end
 
         case col
         when Columnar::BooleanArray
           nodes << FieldNode.new(col.length.to_i64, col.null_count.to_i64)
-          body_offset = push_validity(col, buffers, chunks, body_offset)
-          push_buffer(extract_bitmap_bytes(col.values), buffers, chunks, body_offset)
+          body_offset = push_validity(col, buffers, chunks, body_offset, temp_buffers, pool)
+          push_buffer(extract_bitmap_bytes(col.values, temp_buffers, pool), buffers, chunks, body_offset)
         when Columnar::Int8Array
-          encode_primitive(col, nodes, buffers, chunks, body_offset)
+          encode_primitive(col, nodes, buffers, chunks, body_offset, temp_buffers, pool)
         when Columnar::Int16Array
-          encode_primitive(col, nodes, buffers, chunks, body_offset)
+          encode_primitive(col, nodes, buffers, chunks, body_offset, temp_buffers, pool)
         when Columnar::Int32Array
-          encode_primitive(col, nodes, buffers, chunks, body_offset)
+          encode_primitive(col, nodes, buffers, chunks, body_offset, temp_buffers, pool)
         when Columnar::Int64Array
-          encode_primitive(col, nodes, buffers, chunks, body_offset)
+          encode_primitive(col, nodes, buffers, chunks, body_offset, temp_buffers, pool)
         when Columnar::UInt8Array
-          encode_primitive(col, nodes, buffers, chunks, body_offset)
+          encode_primitive(col, nodes, buffers, chunks, body_offset, temp_buffers, pool)
         when Columnar::UInt16Array
-          encode_primitive(col, nodes, buffers, chunks, body_offset)
+          encode_primitive(col, nodes, buffers, chunks, body_offset, temp_buffers, pool)
         when Columnar::UInt32Array
-          encode_primitive(col, nodes, buffers, chunks, body_offset)
+          encode_primitive(col, nodes, buffers, chunks, body_offset, temp_buffers, pool)
         when Columnar::UInt64Array
-          encode_primitive(col, nodes, buffers, chunks, body_offset)
+          encode_primitive(col, nodes, buffers, chunks, body_offset, temp_buffers, pool)
         when Columnar::Float32Array
-          encode_primitive(col, nodes, buffers, chunks, body_offset)
+          encode_primitive(col, nodes, buffers, chunks, body_offset, temp_buffers, pool)
         when Columnar::Float64Array
-          encode_primitive(col, nodes, buffers, chunks, body_offset)
+          encode_primitive(col, nodes, buffers, chunks, body_offset, temp_buffers, pool)
         when Columnar::Utf8ViewArray, Columnar::BinaryViewArray
-          encode_utf8_as_arrow_utf8(col, nodes, buffers, chunks, body_offset)
+          encode_utf8_as_arrow_utf8(col, nodes, buffers, chunks, body_offset, temp_buffers, pool)
         when Columnar::ListArray, Columnar::MapArray
           nodes << FieldNode.new(col.length.to_i64, col.null_count.to_i64)
-          body_offset = push_validity(col, buffers, chunks, body_offset)
+          body_offset = push_validity(col, buffers, chunks, body_offset, temp_buffers, pool)
 
           src_offsets = col.offsets_ptr
           base = col.length > 0 ? src_offsets[col.offset] : 0_i32
           end_idx = col.length > 0 ? src_offsets[col.offset + col.length] : 0_i32
 
-          if col.offset == 0 && base == 0
-            off_bytes = Bytes.new(col.offsets.data_ptr, (col.length + 1) * 4)
+          if base == 0
+            off_bytes = Bytes.new((src_offsets + col.offset).as(Pointer(UInt8)), (col.length + 1) * 4)
             body_offset = push_buffer(off_bytes, buffers, chunks, body_offset)
           else
-            norm_bytes = Bytes.new((col.length + 1) * 4)
-            (col.length + 1).times do |i|
-              val = src_offsets[col.offset + i] - base
-              IO::ByteFormat::LittleEndian.encode(val, norm_bytes[i * 4, 4])
-            end
-            body_offset = push_buffer(norm_bytes, buffers, chunks, body_offset)
+            norm_buf = Columnar::AlignedBuffer.allocate((col.length.to_i64 + 1_i64) * 4_i64, pool: pool, zero: false)
+            temp_buffers << norm_buf
+            {% unless flag?(:big_endian) %}
+              dst_offsets = norm_buf.as_ptr(Int32)
+              i = 0
+              n_off = col.length + 1
+              while i < n_off
+                dst_offsets[i] = src_offsets[col.offset + i] - base
+                i += 1
+              end
+            {% else %}
+              norm_slice = norm_buf.to_slice
+              (col.length + 1).times do |i|
+                val = src_offsets[col.offset + i] - base
+                IO::ByteFormat::LittleEndian.encode(val, norm_slice[i * 4, 4])
+              end
+            {% end %}
+            body_offset = push_buffer(norm_buf.to_slice, buffers, chunks, body_offset)
           end
 
           child = if base == 0 && end_idx == col.values.length
@@ -1089,12 +1180,12 @@ module Querious
                     sliced
                   end
 
-          encode_column(child, nodes, buffers, chunks, body_offset, temp_arrays, pool)
+          encode_column(child, nodes, buffers, chunks, body_offset, temp_arrays, temp_buffers, pool)
         when Columnar::StructArray
           nodes << FieldNode.new(col.length.to_i64, col.null_count.to_i64)
-          body_offset = push_validity(col, buffers, chunks, body_offset)
+          body_offset = push_validity(col, buffers, chunks, body_offset, temp_buffers, pool)
           col.children.each do |child|
-            body_offset = encode_column(child, nodes, buffers, chunks, body_offset, temp_arrays, pool)
+            body_offset = encode_column(child, nodes, buffers, chunks, body_offset, temp_arrays, temp_buffers, pool)
           end
           body_offset
         when Columnar::NullColumnArray, SchemaEvolution::NullColumnArray
@@ -1103,7 +1194,7 @@ module Querious
           body_offset
         when Columnar::Decimal128Array, SchemaEvolution::Decimal128NullArray
           nodes << FieldNode.new(col.length.to_i64, col.null_count.to_i64)
-          body_offset = push_validity(col, buffers, chunks, body_offset)
+          body_offset = push_validity(col, buffers, chunks, body_offset, temp_buffers, pool)
           byte_len = col.length * 16
           val_bytes = byte_len > 0 ? Bytes.new(col.values.data_ptr, byte_len) : Bytes.empty
           push_buffer(val_bytes, buffers, chunks, body_offset)
@@ -1113,10 +1204,12 @@ module Querious
                 elsif col.values.length == 0
                   SchemaEvolution.build_null_array(col.data_type.dict_value_type, col.length, pool)
                 else
-                  indices = Array(UInt32).new(col.length) do |i|
-                    col.null?(i) ? 0_u32 : col.key_at(i).to_u32
+                  idx_buf = Columnar::AlignedBuffer.allocate(col.length.to_i64 * 4_i64, pool: pool, zero: false)
+                  idx_ptr = idx_buf.as_ptr(UInt32)
+                  col.length.times do |i|
+                    idx_ptr[i] = col.null?(i) ? 0_u32 : col.key_at(i).to_u32
                   end
-                  sel = Columnar::SelectionVector.from_indices(indices)
+                  sel = Columnar::SelectionVector.new(idx_buf, col.length)
                   begin
                     Columnar::Kernels.take(col.values, sel, pool)
                   ensure
@@ -1124,7 +1217,7 @@ module Querious
                   end
                 end
           temp_arrays << mat
-          encode_column(mat, nodes, buffers, chunks, body_offset, temp_arrays, pool)
+          encode_column(mat, nodes, buffers, chunks, body_offset, temp_arrays, temp_buffers, pool)
         else
           raise UnsupportedError.new("Arrow IPC cannot encode column array type #{col.class}")
         end
@@ -1136,12 +1229,30 @@ module Querious
         buffers : Array(BufferMeta),
         chunks : Array(Bytes),
         body_offset : Int64,
+        temp_buffers : Array(Columnar::AlignedBuffer),
+        pool : Columnar::MemoryPool,
       ) : Int64 forall T
         nodes << FieldNode.new(col.length.to_i64, col.null_count.to_i64)
-        body_offset = push_validity(col, buffers, chunks, body_offset)
+        body_offset = push_validity(col, buffers, chunks, body_offset, temp_buffers, pool)
         byte_len = col.length * sizeof(T)
         val_bytes = byte_len > 0 ? Bytes.new(col.values.data_ptr, byte_len) : Bytes.empty
         push_buffer(val_bytes, buffers, chunks, body_offset)
+      end
+
+      @[AlwaysInline]
+      private def copy_outline_bytes(dst : Pointer(UInt8), src : Pointer(UInt8), slen : Int32) : Nil
+        if slen <= 32
+          if slen >= 16
+            Intrinsics.memcpy(dst.as(Void*), src.as(Void*), 16_u64, false)
+            Intrinsics.memcpy((dst + slen - 16).as(Void*), (src + slen - 16).as(Void*), 16_u64, false)
+          else
+            # 13..15 bytes
+            Intrinsics.memcpy(dst.as(Void*), src.as(Void*), 8_u64, false)
+            Intrinsics.memcpy((dst + slen - 8).as(Void*), (src + slen - 8).as(Void*), 8_u64, false)
+          end
+        else
+          Intrinsics.memcpy(dst.as(Void*), src.as(Void*), slen.to_u64, false)
+        end
       end
 
       private def encode_utf8_as_arrow_utf8(
@@ -1150,34 +1261,281 @@ module Querious
         buffers : Array(BufferMeta),
         chunks : Array(Bytes),
         body_offset : Int64,
+        temp_buffers : Array(Columnar::AlignedBuffer),
+        pool : Columnar::MemoryPool,
       ) : Int64
         len = col.length
-        nodes << FieldNode.new(len.to_i64, col.null_count.to_i64)
-        body_offset = push_validity(col, buffers, chunks, body_offset)
+        null_cnt = col.null_count
+        nodes << FieldNode.new(len.to_i64, null_cnt.to_i64)
+        body_offset = push_validity(col, buffers, chunks, body_offset, temp_buffers, pool)
 
-        offsets_bytes = Bytes.new((len + 1) * 4)
-        IO::ByteFormat::LittleEndian.encode(0_i32, offsets_bytes[0, 4])
+        offsets_byte_len = (len.to_i64 + 1_i64) * 4_i64
 
-        total_data = 0_i32
-        len.times do |i|
-          unless col.null?(i)
-            total_data += col.raw_bytes(i).size
-          end
-          IO::ByteFormat::LittleEndian.encode(total_data, offsets_bytes[(i + 1) * 4, 4])
+        # Fast path for empty or all-null columns: zero-filled offsets + empty data buffer.
+        if len == 0 || null_cnt == len
+          offsets_buf = Columnar::AlignedBuffer.allocate(offsets_byte_len, pool: pool, zero: true)
+          temp_buffers << offsets_buf
+          body_offset = push_buffer(offsets_buf.to_slice, buffers, chunks, body_offset)
+          return push_buffer(Bytes.empty, buffers, chunks, body_offset)
         end
 
-        data_bytes = total_data > 0 ? Bytes.new(total_data) : Bytes.empty
-        pos = 0
-        len.times do |i|
-          next if col.null?(i)
-          s = col.raw_bytes(i)
-          if s.size > 0
-            s.copy_to(data_bytes[pos, s.size])
-            pos += s.size
+        offsets_buf = Columnar::AlignedBuffer.allocate(offsets_byte_len, pool: pool, zero: false)
+        temp_buffers << offsets_buf
+        views_ptr = col.views_ptr
+        data_bufs = col.data_buffers
+        total_data = 0_i64
+
+        if null_cnt == 0
+          # Pass 1 (non-null): compute offsets directly from StringView lengths.
+          {% unless flag?(:big_endian) %}
+            offsets_ptr = offsets_buf.as_ptr(Int32)
+            offsets_ptr[0] = 0_i32
+            i = 0
+            while i < len
+              total_data += views_ptr[i].length.to_i64
+              offsets_ptr[i + 1] = total_data.to_i32!
+              i += 1
+            end
+          {% else %}
+            off_slice = offsets_buf.to_slice
+            IO::ByteFormat::LittleEndian.encode(0_i32, off_slice[0, 4])
+            i = 0
+            while i < len
+              total_data += views_ptr[i].length.to_i64
+              IO::ByteFormat::LittleEndian.encode(total_data.to_i32!, off_slice[(i + 1) * 4, 4])
+              i += 1
+            end
+          {% end %}
+
+          if total_data > Int32::MAX.to_i64
+            raise Error.new("Arrow IPC Utf8 column data size #{total_data} exceeds 32-bit offset limit")
           end
+
+          # Pass 2 (non-null): pack bytes into a single off-heap buffer with 16-byte slack
+          # so inline <= 12B strings copy via fixed 8+4 byte unaligned loads/stores (zero libc calls).
+          data_bytes = if total_data > 0_i64
+                         data_buf = Columnar::AlignedBuffer.allocate(total_data + 16_i64, pool: pool, zero: false)
+                         temp_buffers << data_buf
+                         data_ptr = data_buf.data_ptr
+                         pos = 0_i64
+
+                         if data_bufs.empty?
+                           # Every string is guaranteed inline (<= 12 bytes).
+                           i = 0
+                           while i < len
+                             v_ptr = views_ptr + i
+                             slen = v_ptr.value.length
+                             if slen > 0
+                               src = v_ptr.as(Pointer(UInt8)) + 4
+                               dst = data_ptr + pos
+                               Intrinsics.memcpy(dst.as(Void*), src.as(Void*), 8_u64, false)
+                               Intrinsics.memcpy((dst + 8).as(Void*), (src + 8).as(Void*), 4_u64, false)
+                               pos += slen
+                             end
+                             i += 1
+                           end
+                         elsif data_bufs.size == 1
+                           single_src = data_bufs.to_unsafe[0].data_ptr
+                           i = 0
+                           while i < len
+                             v_ptr = views_ptr + i
+                             slen = v_ptr.value.length
+                             if slen <= Columnar::StringView::INLINE_MAX_LEN
+                               if slen > 0
+                                 src = v_ptr.as(Pointer(UInt8)) + 4
+                                 dst = data_ptr + pos
+                                 Intrinsics.memcpy(dst.as(Void*), src.as(Void*), 8_u64, false)
+                                 Intrinsics.memcpy((dst + 8).as(Void*), (src + 8).as(Void*), 4_u64, false)
+                                 pos += slen
+                               end
+                             else
+                               src = single_src + v_ptr.value.buffer_offset
+                               copy_outline_bytes(data_ptr + pos, src, slen)
+                               pos += slen
+                             end
+                             i += 1
+                           end
+                         elsif data_bufs.size <= 64
+                           buf_ptrs = uninitialized Pointer(UInt8)[64]
+                           n_bufs = data_bufs.size
+                           db_raw = data_bufs.to_unsafe
+                           bi = 0
+                           while bi < n_bufs
+                             buf_ptrs[bi] = db_raw[bi].data_ptr
+                             bi += 1
+                           end
+                           i = 0
+                           while i < len
+                             v_ptr = views_ptr + i
+                             slen = v_ptr.value.length
+                             if slen <= Columnar::StringView::INLINE_MAX_LEN
+                               if slen > 0
+                                 src = v_ptr.as(Pointer(UInt8)) + 4
+                                 dst = data_ptr + pos
+                                 Intrinsics.memcpy(dst.as(Void*), src.as(Void*), 8_u64, false)
+                                 Intrinsics.memcpy((dst + 8).as(Void*), (src + 8).as(Void*), 4_u64, false)
+                                 pos += slen
+                               end
+                             else
+                               src = buf_ptrs[v_ptr.value.buffer_index] + v_ptr.value.buffer_offset
+                               copy_outline_bytes(data_ptr + pos, src, slen)
+                               pos += slen
+                             end
+                             i += 1
+                           end
+                         else
+                           db_raw = data_bufs.to_unsafe
+                           i = 0
+                           while i < len
+                             v_ptr = views_ptr + i
+                             slen = v_ptr.value.length
+                             if slen <= Columnar::StringView::INLINE_MAX_LEN
+                               if slen > 0
+                                 src = v_ptr.as(Pointer(UInt8)) + 4
+                                 dst = data_ptr + pos
+                                 Intrinsics.memcpy(dst.as(Void*), src.as(Void*), 8_u64, false)
+                                 Intrinsics.memcpy((dst + 8).as(Void*), (src + 8).as(Void*), 4_u64, false)
+                                 pos += slen
+                               end
+                             else
+                               src = db_raw[v_ptr.value.buffer_index].data_ptr + v_ptr.value.buffer_offset
+                               copy_outline_bytes(data_ptr + pos, src, slen)
+                               pos += slen
+                             end
+                             i += 1
+                           end
+                         end
+
+                         Bytes.new(data_ptr, total_data.to_i32)
+                       else
+                         Bytes.empty
+                       end
+
+          body_offset = push_buffer(offsets_buf.to_slice, buffers, chunks, body_offset)
+          return push_buffer(data_bytes, buffers, chunks, body_offset)
         end
 
-        body_offset = push_buffer(offsets_bytes, buffers, chunks, body_offset)
+        # Nullable path (0 < null_cnt < len).
+        validity = col.validity.not_nil!
+        val_ptr = validity.buffer.data_ptr
+        val_bit_off = validity.bit_offset
+
+        {% unless flag?(:big_endian) %}
+          offsets_ptr = offsets_buf.as_ptr(Int32)
+          offsets_ptr[0] = 0_i32
+          i = 0
+          while i < len
+            bit_idx = val_bit_off + i
+            if ((val_ptr[bit_idx >> 3] >> (bit_idx & 7)) & 1_u8) != 0_u8
+              total_data += views_ptr[i].length.to_i64
+            end
+            offsets_ptr[i + 1] = total_data.to_i32!
+            i += 1
+          end
+        {% else %}
+          off_slice = offsets_buf.to_slice
+          IO::ByteFormat::LittleEndian.encode(0_i32, off_slice[0, 4])
+          i = 0
+          while i < len
+            bit_idx = val_bit_off + i
+            if ((val_ptr[bit_idx >> 3] >> (bit_idx & 7)) & 1_u8) != 0_u8
+              total_data += views_ptr[i].length.to_i64
+            end
+            IO::ByteFormat::LittleEndian.encode(total_data.to_i32!, off_slice[(i + 1) * 4, 4])
+            i += 1
+          end
+        {% end %}
+
+        if total_data > Int32::MAX.to_i64
+          raise Error.new("Arrow IPC Utf8 column data size #{total_data} exceeds 32-bit offset limit")
+        end
+
+        data_bytes = if total_data > 0_i64
+                       data_buf = Columnar::AlignedBuffer.allocate(total_data + 16_i64, pool: pool, zero: false)
+                       temp_buffers << data_buf
+                       data_ptr = data_buf.data_ptr
+                       pos = 0_i64
+
+                       if data_bufs.empty?
+                         i = 0
+                         while i < len
+                           bit_idx = val_bit_off + i
+                           if ((val_ptr[bit_idx >> 3] >> (bit_idx & 7)) & 1_u8) != 0_u8
+                             v_ptr = views_ptr + i
+                             slen = v_ptr.value.length
+                             if slen > 0
+                               src = v_ptr.as(Pointer(UInt8)) + 4
+                               dst = data_ptr + pos
+                               Intrinsics.memcpy(dst.as(Void*), src.as(Void*), 8_u64, false)
+                               Intrinsics.memcpy((dst + 8).as(Void*), (src + 8).as(Void*), 4_u64, false)
+                               pos += slen
+                             end
+                           end
+                           i += 1
+                         end
+                       elsif data_bufs.size <= 64
+                         null_buf_ptrs = uninitialized Pointer(UInt8)[64]
+                         n_bufs = data_bufs.size
+                         db_raw = data_bufs.to_unsafe
+                         bi = 0
+                         while bi < n_bufs
+                           null_buf_ptrs[bi] = db_raw[bi].data_ptr
+                           bi += 1
+                         end
+                         i = 0
+                         while i < len
+                           bit_idx = val_bit_off + i
+                           if ((val_ptr[bit_idx >> 3] >> (bit_idx & 7)) & 1_u8) != 0_u8
+                             v_ptr = views_ptr + i
+                             slen = v_ptr.value.length
+                             if slen <= Columnar::StringView::INLINE_MAX_LEN
+                               if slen > 0
+                                 src = v_ptr.as(Pointer(UInt8)) + 4
+                                 dst = data_ptr + pos
+                                 Intrinsics.memcpy(dst.as(Void*), src.as(Void*), 8_u64, false)
+                                 Intrinsics.memcpy((dst + 8).as(Void*), (src + 8).as(Void*), 4_u64, false)
+                                 pos += slen
+                               end
+                             else
+                               src = null_buf_ptrs[v_ptr.value.buffer_index] + v_ptr.value.buffer_offset
+                               copy_outline_bytes(data_ptr + pos, src, slen)
+                               pos += slen
+                             end
+                           end
+                           i += 1
+                         end
+                       else
+                         db_raw = data_bufs.to_unsafe
+                         i = 0
+                         while i < len
+                           bit_idx = val_bit_off + i
+                           if ((val_ptr[bit_idx >> 3] >> (bit_idx & 7)) & 1_u8) != 0_u8
+                             v_ptr = views_ptr + i
+                             slen = v_ptr.value.length
+                             if slen <= Columnar::StringView::INLINE_MAX_LEN
+                               if slen > 0
+                                 src = v_ptr.as(Pointer(UInt8)) + 4
+                                 dst = data_ptr + pos
+                                 Intrinsics.memcpy(dst.as(Void*), src.as(Void*), 8_u64, false)
+                                 Intrinsics.memcpy((dst + 8).as(Void*), (src + 8).as(Void*), 4_u64, false)
+                                 pos += slen
+                               end
+                             else
+                               src = db_raw[v_ptr.value.buffer_index].data_ptr + v_ptr.value.buffer_offset
+                               copy_outline_bytes(data_ptr + pos, src, slen)
+                               pos += slen
+                             end
+                           end
+                           i += 1
+                         end
+                       end
+
+                       Bytes.new(data_ptr, total_data.to_i32)
+                     else
+                       Bytes.empty
+                     end
+
+        body_offset = push_buffer(offsets_buf.to_slice, buffers, chunks, body_offset)
         push_buffer(data_bytes, buffers, chunks, body_offset)
       end
 
@@ -1192,9 +1550,17 @@ module Querious
         case val
         when Columnar::BooleanArray
           if is_null
-            Columnar::BooleanArray.from_nullable(Array(Bool?).new(len, nil), pool: pool)
+            vals = Columnar::ValidityBitmap.new_filled(len, false, pool: pool)
+            begin
+              bm = len > 0 ? Columnar::ValidityBitmap.new_filled(len, false, pool: pool) : nil
+              Columnar::BooleanArray.new(vals, bm, len)
+            rescue ex
+              vals.release
+              raise ex
+            end
           else
-            Columnar::BooleanArray.from_values(Array(Bool).new(len, val.raw_value(0)), pool: pool)
+            vals = Columnar::ValidityBitmap.new_filled(len, val.raw_value(0), pool: pool)
+            Columnar::BooleanArray.new(vals, nil, len)
           end
         when Columnar::Int8Array    then materialize_const_prim(val, len, is_null, pool)
         when Columnar::Int16Array   then materialize_const_prim(val, len, is_null, pool)
@@ -1332,7 +1698,7 @@ module Querious
         words = Columnar::ValidityBitmap.words_for_bits(length)
         aligned = Columnar::AlignedBuffer.allocate(words.to_i64 * 8_i64, pool: pool, zero: true)
         begin
-          raw[0, min_bytes].copy_to(Bytes.new(aligned.data_ptr, min_bytes)) if min_bytes > 0
+          Intrinsics.memcpy(aligned.data_ptr.as(Void*), raw.to_unsafe.as(Void*), min_bytes.to_u64, false) if min_bytes > 0
 
           # Mask trailing bits beyond `length` so hardware popcount is exact.
           rem = length & 63
@@ -1442,7 +1808,7 @@ module Querious
           words = Columnar::ValidityBitmap.words_for_bits(len)
           vb = Columnar::AlignedBuffer.allocate(words.to_i64 * 8_i64, pool: pool, zero: true)
           val_buf = vb
-          raw[0, min_bytes].copy_to(Bytes.new(vb.data_ptr, min_bytes)) if min_bytes > 0
+          Intrinsics.memcpy(vb.data_ptr.as(Void*), raw.to_unsafe.as(Void*), min_bytes.to_u64, false) if min_bytes > 0
 
           rem = len & 63
           if rem > 0
@@ -1479,14 +1845,67 @@ module Querious
           if needed > raw.size.to_i64
             raise Error.new("Arrow IPC primitive buffer too small (#{raw.size} < #{needed} for length #{len})")
           end
-          vb = Columnar::AlignedBuffer.allocate(needed, pool: pool, zero: true)
+          vb = Columnar::AlignedBuffer.allocate(needed, pool: pool, zero: false)
           val_buf = vb
-          raw[0, needed.to_i32].copy_to(Bytes.new(vb.data_ptr, needed.to_i32)) if needed > 0_i64
+          Intrinsics.memcpy(vb.data_ptr.as(Void*), raw.to_unsafe.as(Void*), needed.to_u64, false) if needed > 0_i64
           Columnar::PrimitiveArray(T).new(vb, len, validity, dt)
         rescue ex
           val_buf.try(&.release)
           validity.try(&.release)
           raise ex
+        end
+      end
+
+      @[AlwaysInline]
+      private def read_le_i32(ptr : Pointer(UInt8), byte_offset : Int32) : Int32
+        {% unless flag?(:big_endian) %}
+          val = 0_i32
+          Intrinsics.memcpy(pointerof(val).as(Void*), (ptr + byte_offset).as(Void*), 4_u64, false)
+          val
+        {% else %}
+          IO::ByteFormat::LittleEndian.decode(Int32, Bytes.new(ptr + byte_offset, 4))
+        {% end %}
+      end
+
+      @[AlwaysInline]
+      private def read_le_i64(ptr : Pointer(UInt8), byte_offset : Int32) : Int64
+        {% unless flag?(:big_endian) %}
+          val = 0_i64
+          Intrinsics.memcpy(pointerof(val).as(Void*), (ptr + byte_offset).as(Void*), 8_u64, false)
+          val
+        {% else %}
+          IO::ByteFormat::LittleEndian.decode(Int64, Bytes.new(ptr + byte_offset, 8))
+        {% end %}
+      end
+
+      @[AlwaysInline]
+      private def read_u32_unaligned(ptr : Pointer(UInt8)) : UInt32
+        val = 0_u32
+        Intrinsics.memcpy(pointerof(val).as(Void*), ptr.as(Void*), 4_u64, false)
+        val
+      end
+
+      # Writes an inline `StringView` (`0 <= slen <= 12`) directly into `v_ptr`
+      # without calling libc `memcpy`, preserving exact zero-padding in unused inline bytes.
+      @[AlwaysInline]
+      private def write_inline_view(
+        v_ptr : Pointer(Columnar::StringView),
+        src : Pointer(UInt8),
+        slen : Int32,
+      ) : Nil
+        v_ptr.value = Columnar::StringView.new(slen, 0_u32, 0, 0)
+        return if slen == 0
+        dst = v_ptr.as(Pointer(UInt8)) + 4
+        if slen >= 8
+          Intrinsics.memcpy(dst.as(Void*), src.as(Void*), 8_u64, false)
+          Intrinsics.memcpy((dst + slen - 4).as(Void*), (src + slen - 4).as(Void*), 4_u64, false)
+        elsif slen >= 4
+          Intrinsics.memcpy(dst.as(Void*), src.as(Void*), 4_u64, false)
+          Intrinsics.memcpy((dst + slen - 4).as(Void*), (src + slen - 4).as(Void*), 4_u64, false)
+        else
+          dst[0] = src[0]
+          dst[1] = src[1] if slen >= 2
+          dst[2] = src[2] if slen == 3
         end
       end
 
@@ -1497,6 +1916,28 @@ module Querious
         body : Bytes,
         pool : Columnar::MemoryPool,
       ) : Columnar::Utf8ViewArray
+        views_buf, data_bufs, len, validity = decode_var_bytes_buffers(cursor, nodes, buffers, body, pool)
+        Columnar::Utf8ViewArray.new(views_buf, data_bufs, len, validity)
+      end
+
+      private def decode_binary_to_view(
+        cursor : DecodeCursor,
+        nodes : Array(FieldNode),
+        buffers : Array(BufferMeta),
+        body : Bytes,
+        pool : Columnar::MemoryPool,
+      ) : SchemaEvolution::BinaryViewNullArray
+        views_buf, data_bufs, len, validity = decode_var_bytes_buffers(cursor, nodes, buffers, body, pool)
+        SchemaEvolution::BinaryViewNullArray.new(views_buf, data_bufs, len, validity)
+      end
+
+      private def decode_var_bytes_buffers(
+        cursor : DecodeCursor,
+        nodes : Array(FieldNode),
+        buffers : Array(BufferMeta),
+        body : Bytes,
+        pool : Columnar::MemoryPool,
+      ) : {Columnar::AlignedBuffer, Array(Columnar::AlignedBuffer), Int32, Columnar::ValidityBitmap?}
         node = cursor.next_node(nodes)
         val_meta = cursor.next_buffer(buffers)
         second_meta = cursor.next_buffer(buffers)
@@ -1505,54 +1946,135 @@ module Querious
         # Native Arrow Utf8View / BinaryView layout (variadicBufferCounts present):
         # [validity, views (len * 16 bytes), data_buf_0, ..., data_buf_(n-1)]
         if cursor.has_variadic? && (len == 0 ? second_meta.length == 0_i64 : second_meta.length == len.to_i64 * 16_i64)
-          return decode_native_utf8_view(node, val_meta, second_meta, len, cursor, buffers, body, pool)
+          return decode_native_view_buffers(node, val_meta, second_meta, len, cursor, buffers, body, pool)
         end
 
         data_meta = cursor.next_buffer(buffers)
-
-        val_bytes = (val_meta.length > 0 && node.null_count != 0_i64) ? slice_body(body, val_meta) : Bytes.empty
-        if !val_bytes.empty? && val_bytes.size < Columnar::ValidityBitmap.bytes_for_bits(len)
-          raise Error.new("Arrow IPC Utf8 validity buffer too small (#{val_bytes.size} for length #{len})")
-        end
         off_bytes = slice_body(body, second_meta)
         data_bytes = slice_body(body, data_meta)
 
-        if len > 0 && off_bytes.size.to_i64 < (len.to_i64 + 1_i64) * 4_i64
+        if len == 0
+          empty_views = Columnar::AlignedBuffer.allocate(0_i64, pool: pool, zero: false)
+          return {empty_views, [] of Columnar::AlignedBuffer, 0, nil}
+        end
+
+        if off_bytes.size.to_i64 < (len.to_i64 + 1_i64) * 4_i64
           raise Error.new("Arrow IPC Utf8 offsets buffer too small (#{off_bytes.size} for length #{len})")
         end
-        is_large_offsets = len > 0 && off_bytes.size.to_i64 == (len.to_i64 + 1_i64) * 8_i64
-        builder = Columnar::Utf8ViewArrayBuilder.new(len, pool: pool)
+        is_large_offsets = off_bytes.size.to_i64 == (len.to_i64 + 1_i64) * 8_i64
+
+        validity = decode_validity(val_meta, body, len, node.null_count, pool)
+        views_buf : Columnar::AlignedBuffer? = nil
+        data_buf : Columnar::AlignedBuffer? = nil
+
         begin
-          len.times do |i|
-            is_valid = val_bytes.empty? ? true : (((val_bytes[i >> 3] >> (i & 7)) & 1_u8) != 0_u8)
-            if !is_valid
-              builder.append_null
-            else
-              s, e = if is_large_offsets
-                       {
-                         IO::ByteFormat::LittleEndian.decode(Int64, off_bytes[i * 8, 8]).to_i32,
-                         IO::ByteFormat::LittleEndian.decode(Int64, off_bytes[(i + 1) * 8, 8]).to_i32,
-                       }
-                     else
-                       {
-                         IO::ByteFormat::LittleEndian.decode(Int32, off_bytes[i * 4, 4]),
-                         IO::ByteFormat::LittleEndian.decode(Int32, off_bytes[(i + 1) * 4, 4]),
-                       }
-                     end
-              if s < 0 || e < s || e > data_bytes.size
-                raise Error.new("Arrow IPC Utf8 offsets [#{s}, #{e}) out of bounds for data size #{data_bytes.size}")
+          vb = Columnar::AlignedBuffer.allocate(len.to_i64 * 16_i64, pool: pool, zero: false)
+          views_buf = vb
+          views_ptr = vb.as_ptr(Columnar::StringView)
+          off_ptr = off_bytes.to_unsafe
+          data_ptr = data_bytes.to_unsafe
+          data_size = data_bytes.size
+          data_size_u32 = data_size.to_u32
+          has_outline = false
+
+          if !is_large_offsets
+            if validity.nil?
+              # Fast non-null 32-bit Arrow Utf8 / Binary path:
+              # Roll start offset `s = e` (1 load per row), write views directly into `vb`.
+              s = read_le_i32(off_ptr, 0)
+              i = 0
+              while i < len
+                e = read_le_i32(off_ptr, (i + 1) * 4)
+                if s.to_u32! > e.to_u32! || e.to_u32! > data_size_u32
+                  raise Error.new("Arrow IPC Utf8 offsets [#{s}, #{e}) out of bounds for data size #{data_size}")
+                end
+                slen = e - s
+                v_ptr = views_ptr + i
+                if slen <= Columnar::StringView::INLINE_MAX_LEN
+                  write_inline_view(v_ptr, data_ptr + s, slen)
+                else
+                  has_outline = true
+                  prefix = read_u32_unaligned(data_ptr + s)
+                  v_ptr.value = Columnar::StringView.new(slen, prefix, 0, s)
+                end
+                s = e
+                i += 1
               end
-              builder.append_bytes(data_bytes[s, e - s])
+            else
+              # Nullable 32-bit Arrow Utf8 / Binary path (`validity.bit_offset == 0`).
+              val_ptr = validity.buffer.data_ptr
+              i = 0
+              while i < len
+                if ((val_ptr[i >> 3] >> (i & 7)) & 1_u8) != 0_u8
+                  s = read_le_i32(off_ptr, i * 4)
+                  e = read_le_i32(off_ptr, (i + 1) * 4)
+                  if s.to_u32! > e.to_u32! || e.to_u32! > data_size_u32
+                    raise Error.new("Arrow IPC Utf8 offsets [#{s}, #{e}) out of bounds for data size #{data_size}")
+                  end
+                  slen = e - s
+                  v_ptr = views_ptr + i
+                  if slen <= Columnar::StringView::INLINE_MAX_LEN
+                    write_inline_view(v_ptr, data_ptr + s, slen)
+                  else
+                    has_outline = true
+                    prefix = read_u32_unaligned(data_ptr + s)
+                    v_ptr.value = Columnar::StringView.new(slen, prefix, 0, s)
+                  end
+                else
+                  views_ptr[i] = Columnar::StringView.new
+                end
+                i += 1
+              end
+            end
+          else
+            # 64-bit Arrow LargeUtf8 / LargeBinary path.
+            val_ptr = validity ? validity.buffer.data_ptr : Pointer(UInt8).null
+            data_size_i64 = data_size.to_i64
+            i = 0
+            while i < len
+              if val_ptr.null? || ((val_ptr[i >> 3] >> (i & 7)) & 1_u8) != 0_u8
+                s64 = read_le_i64(off_ptr, i * 8)
+                e64 = read_le_i64(off_ptr, (i + 1) * 8)
+                if s64 < 0_i64 || e64 < s64 || e64 > data_size_i64
+                  raise Error.new("Arrow IPC Utf8 offsets [#{s64}, #{e64}) out of bounds for data size #{data_size}")
+                end
+                s = s64.to_i32
+                slen = (e64 - s64).to_i32
+                v_ptr = views_ptr + i
+                if slen <= Columnar::StringView::INLINE_MAX_LEN
+                  write_inline_view(v_ptr, data_ptr + s, slen)
+                else
+                  has_outline = true
+                  prefix = read_u32_unaligned(data_ptr + s)
+                  v_ptr.value = Columnar::StringView.new(slen, prefix, 0, s)
+                end
+              else
+                views_ptr[i] = Columnar::StringView.new
+              end
+              i += 1
             end
           end
-          builder.finish
+
+          # Copy the contiguous Arrow data buffer ONCE only if at least one out-of-line (> 12B) value exists.
+          data_bufs = if has_outline
+                        db = Columnar::AlignedBuffer.allocate(data_size.to_i64, pool: pool, zero: false)
+                        data_buf = db
+                        Intrinsics.memcpy(db.data_ptr.as(Void*), data_ptr.as(Void*), data_size.to_u64, false) if data_size > 0
+                        [db]
+                      else
+                        [] of Columnar::AlignedBuffer
+                      end
+
+          {vb, data_bufs, len, validity}
         rescue ex
-          builder.release
+          data_buf.try(&.release)
+          views_buf.try(&.release)
+          validity.try(&.release)
           raise ex
         end
       end
 
-      private def decode_native_utf8_view(
+      private def decode_native_view_buffers(
         node : FieldNode,
         val_meta : BufferMeta,
         views_meta : BufferMeta,
@@ -1561,7 +2083,7 @@ module Querious
         buffers : Array(BufferMeta),
         body : Bytes,
         pool : Columnar::MemoryPool,
-      ) : Columnar::Utf8ViewArray
+      ) : {Columnar::AlignedBuffer, Array(Columnar::AlignedBuffer), Int32, Columnar::ValidityBitmap?}
         n_variadic = cursor.next_variadic
         if n_variadic < 0_i64 || n_variadic > 100_000_i64
           raise Error.new("Invalid Arrow IPC variadic buffer count: #{n_variadic}")
@@ -1579,61 +2101,47 @@ module Querious
           if views_raw.size.to_i64 < views_bytes_needed
             raise Error.new("Arrow IPC Utf8View views buffer too small (#{views_raw.size} < #{views_bytes_needed})")
           end
-          vb = Columnar::AlignedBuffer.allocate(views_bytes_needed, pool: pool, zero: true)
+          vb = Columnar::AlignedBuffer.allocate(views_bytes_needed, pool: pool, zero: false)
           views_buf = vb
-          views_raw[0, views_bytes_needed.to_i32].copy_to(Bytes.new(vb.data_ptr, views_bytes_needed.to_i32)) if views_bytes_needed > 0_i64
+          Intrinsics.memcpy(vb.data_ptr.as(Void*), views_raw.to_unsafe.as(Void*), views_bytes_needed.to_u64, false) if views_bytes_needed > 0_i64
 
           n_variadic.to_i32.times do
             dm = cursor.next_buffer(buffers)
             raw = slice_body(body, dm)
             ab = Columnar::AlignedBuffer.allocate(raw.size.to_i64, pool: pool, zero: false)
-            raw.copy_to(Bytes.new(ab.data_ptr, raw.size)) if raw.size > 0
+            Intrinsics.memcpy(ab.data_ptr.as(Void*), raw.to_unsafe.as(Void*), raw.size.to_u64, false) if raw.size > 0
             data_bufs << ab
           end
 
           # Validate out-of-line view pointers against data buffer bounds.
           vptr = vb.as_ptr(Columnar::StringView)
-          len.times do |i|
-            next if validity && !validity.valid?(i)
-            v = vptr[i]
-            if v.length < 0
-              raise Error.new("Arrow IPC Utf8View negative string length #{v.length} at row #{i}")
-            end
-            unless v.inline?
-              bi = v.buffer_index
-              off = v.buffer_offset
-              if bi < 0 || bi >= data_bufs.size || off < 0 || off.to_i64 + v.length.to_i64 > data_bufs[bi].size
-                raise Error.new("Arrow IPC Utf8View out-of-bounds view (buf=#{bi}, off=#{off}, len=#{v.length}) at row #{i}")
+          n_data = data_bufs.size
+          db_raw = data_bufs.to_unsafe
+          val_ptr = validity ? validity.buffer.data_ptr : Pointer(UInt8).null
+          i = 0
+          while i < len
+            if val_ptr.null? || ((val_ptr[i >> 3] >> (i & 7)) & 1_u8) != 0_u8
+              v = vptr[i]
+              if v.length < 0
+                raise Error.new("Arrow IPC Utf8View negative string length #{v.length} at row #{i}")
+              end
+              unless v.inline?
+                bi = v.buffer_index
+                off = v.buffer_offset
+                if bi < 0 || bi >= n_data || off < 0 || off.to_i64 + v.length.to_i64 > db_raw[bi].byte_length
+                  raise Error.new("Arrow IPC Utf8View out-of-bounds view (buf=#{bi}, off=#{off}, len=#{v.length}) at row #{i}")
+                end
               end
             end
+            i += 1
           end
 
-          Columnar::Utf8ViewArray.new(vb, data_bufs, len, validity)
+          {vb, data_bufs, len, validity}
         rescue ex
           data_bufs.each(&.release)
           views_buf.try(&.release)
           validity.try(&.release)
           raise ex
-        end
-      end
-
-      private def decode_binary_to_view(
-        cursor : DecodeCursor,
-        nodes : Array(FieldNode),
-        buffers : Array(BufferMeta),
-        body : Bytes,
-        pool : Columnar::MemoryPool,
-      ) : SchemaEvolution::BinaryViewNullArray
-        utf8 = decode_utf8_to_view(cursor, nodes, buffers, body, pool)
-        begin
-          SchemaEvolution::BinaryViewNullArray.new(
-            utf8.views.retain,
-            utf8.data_buffers.map(&.retain),
-            utf8.length,
-            utf8.validity.try(&.retain),
-          )
-        ensure
-          utf8.release
         end
       end
 
@@ -1658,9 +2166,9 @@ module Querious
           if needed > raw.size.to_i64
             raise Error.new("Arrow IPC Decimal128 buffer too small (#{raw.size} < #{needed} for length #{len})")
           end
-          vb = Columnar::AlignedBuffer.allocate(needed, pool: pool, zero: true)
+          vb = Columnar::AlignedBuffer.allocate(needed, pool: pool, zero: false)
           val_buf = vb
-          raw[0, needed.to_i32].copy_to(Bytes.new(vb.data_ptr, needed.to_i32)) if needed > 0_i64
+          Intrinsics.memcpy(vb.data_ptr.as(Void*), raw.to_unsafe.as(Void*), needed.to_u64, false) if needed > 0_i64
           SchemaEvolution::Decimal128NullArray.new(vb, len, validity, dt)
         rescue ex
           val_buf.try(&.release)
@@ -1691,10 +2199,10 @@ module Querious
           if len > 0 && raw_off.size.to_i64 < needed
             raise Error.new("Arrow IPC Map offsets buffer too small (#{raw_off.size} < #{needed} for length #{len})")
           end
-          ob = Columnar::AlignedBuffer.allocate(needed, pool: pool, zero: true)
-          off_buf = ob
           copy_len = Math.min(raw_off.size, needed.to_i32)
-          raw_off[0, copy_len].copy_to(Bytes.new(ob.data_ptr, copy_len)) if copy_len > 0
+          ob = Columnar::AlignedBuffer.allocate(needed, pool: pool, zero: copy_len < needed.to_i32)
+          off_buf = ob
+          Intrinsics.memcpy(ob.data_ptr.as(Void*), raw_off.to_unsafe.as(Void*), copy_len.to_u64, false) if copy_len > 0
 
           entries_dt = Columnar::DataType.struct_type([
             {dt.map_key_name, dt.map_key_type},
@@ -1733,10 +2241,10 @@ module Querious
           if len > 0 && raw_off.size.to_i64 < needed
             raise Error.new("Arrow IPC List offsets buffer too small (#{raw_off.size} < #{needed} for length #{len})")
           end
-          ob = Columnar::AlignedBuffer.allocate(needed, pool: pool, zero: true)
-          off_buf = ob
           copy_len = Math.min(raw_off.size, needed.to_i32)
-          raw_off[0, copy_len].copy_to(Bytes.new(ob.data_ptr, copy_len)) if copy_len > 0
+          ob = Columnar::AlignedBuffer.allocate(needed, pool: pool, zero: copy_len < needed.to_i32)
+          off_buf = ob
+          Intrinsics.memcpy(ob.data_ptr.as(Void*), raw_off.to_unsafe.as(Void*), copy_len.to_u64, false) if copy_len > 0
 
           ch = decode_column(dt.list_element_type, cursor, nodes, buffers, body, pool)
           child = ch

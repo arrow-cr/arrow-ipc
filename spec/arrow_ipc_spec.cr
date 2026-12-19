@@ -876,4 +876,344 @@ describe Querious::ArrowIpc do
       end
     end
   end
+
+  describe "Utf8View and BinaryView fast-path edge cases" do
+    it "round-trips empty, all-null, inline (0..12B), outline (13B..4KiB), and multibyte UTF-8 with zero leaks" do
+      with_checked_pool do |pool|
+        # 1. Empty 0-row Utf8View & BinaryView batch
+        schema = Schema.new([
+          Field.new("s", DataType.utf8_view, nullable: true),
+          Field.new("b", DataType.binary_view, nullable: true),
+        ])
+        empty_batch = RecordBatch.new(schema, [
+          Utf8ViewArray.from_values([] of String, pool: pool).as(ColumnArray),
+          BinaryViewArray.from_values([] of Bytes, pool: pool).as(ColumnArray),
+        ])
+        begin
+          bytes = ArrowIpc.encode_stream(schema, [empty_batch], pool)
+          _, dec = ArrowIpc.decode_stream(bytes, pool)
+          begin
+            dec.size.should eq(1)
+            dec[0].row_count.should eq(0)
+            dec[0][0].as(Utf8ViewArray).to_a.should eq([] of String?)
+            dec[0][1].as(BinaryViewArray).to_a.should eq([] of Bytes?)
+          ensure
+            dec.each(&.release)
+          end
+        ensure
+          empty_batch.release
+        end
+
+        # 2. All-null Utf8View & BinaryView (17 rows — non-byte-aligned bitmap)
+        all_null_s = Array(String?).new(17, nil)
+        all_null_b = Array(Bytes?).new(17, nil)
+        null_batch = RecordBatch.new(schema, [
+          Utf8ViewArray.from_nullable(all_null_s, pool: pool).as(ColumnArray),
+          BinaryViewArray.from_nullable(all_null_b, pool: pool).as(ColumnArray),
+        ])
+        begin
+          bytes = ArrowIpc.encode_stream(schema, [null_batch], pool)
+          _, dec = ArrowIpc.decode_stream(bytes, pool)
+          begin
+            dec[0].row_count.should eq(17)
+            dec[0][0].as(Utf8ViewArray).null_count.should eq(17)
+            dec[0][0].as(Utf8ViewArray).to_a.should eq(all_null_s)
+            dec[0][0].as(Utf8ViewArray).data_buffers.should be_empty
+            dec[0][1].as(BinaryViewArray).null_count.should eq(17)
+            dec[0][1].as(BinaryViewArray).to_a.should eq(all_null_b)
+            dec[0][1].as(BinaryViewArray).data_buffers.should be_empty
+          ensure
+            dec.each(&.release)
+          end
+        ensure
+          null_batch.release
+        end
+
+        # 3. Exhaustive length sweep (0..12 inline, 13..15, 16..32, >32 outline, multibyte UTF-8, raw binary)
+        lengths = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 24, 31, 32, 33, 64, 128, 4096]
+        str_vals = lengths.map_with_index do |len, idx|
+          String.build(len) do |io|
+            len.times { |j| io << ('a'.ord + ((idx + j) % 26)).chr }
+          end
+        end
+        # Add multibyte UTF-8 strings spanning inline (<=12B) and outline (>12B)
+        str_vals << "é"           # 2 bytes
+        str_vals << "日本語"         # 9 bytes (inline)
+        str_vals << "🚀🔥✨"         # 11 bytes (inline: 4+4+3)
+        str_vals << "🚀🔥🚀"         # 12 bytes (exact inline boundary!)
+        str_vals << "🚀🔥🚀!"        # 13 bytes (first outline!)
+        str_vals << "こんにちは世界🎉テスト" # > 12 bytes (outline)
+
+        bin_vals = str_vals.map_with_index do |s, idx|
+          Bytes.new(s.bytesize) { |j| ((idx * 31 + j * 17 + 0x80) & 0xFF).to_u8 }
+        end
+        # Ensure NUL bytes and high bytes exist inside inline & outline binary values
+        bin_vals[4] = Bytes[0x00_u8, 0xFF_u8, 0x00_u8, 0xFE_u8]
+        bin_vals[12] = Bytes[0x00_u8, 0x01_u8, 0x02_u8, 0x03_u8, 0x04_u8, 0x05_u8, 0x06_u8, 0x07_u8, 0x08_u8, 0x09_u8, 0xFE_u8, 0xFF_u8]
+
+        # Test both non-null and mixed-null variants
+        sweep_non_null = RecordBatch.new(schema, [
+          Utf8ViewArray.from_values(str_vals, pool: pool).as(ColumnArray),
+          BinaryViewArray.from_values(bin_vals, pool: pool).as(ColumnArray),
+        ])
+        mixed_s = Array(String?).new(str_vals.size * 2) { |i| i.even? ? str_vals[i // 2] : nil }
+        mixed_b = Array(Bytes?).new(bin_vals.size * 2) { |i| i.odd? ? bin_vals[i // 2] : nil }
+        sweep_nullable = RecordBatch.new(schema, [
+          Utf8ViewArray.from_nullable(mixed_s, pool: pool).as(ColumnArray),
+          BinaryViewArray.from_nullable(mixed_b, pool: pool).as(ColumnArray),
+        ])
+
+        begin
+          bytes = ArrowIpc.encode_stream(schema, [sweep_non_null, sweep_nullable], pool)
+          _, dec = ArrowIpc.decode_stream(bytes, pool)
+          begin
+            dec.size.should eq(2)
+            dec[0][0].as(Utf8ViewArray).to_a.should eq(str_vals.map(&.as(String?)))
+            dec[0][1].as(BinaryViewArray).to_a.should eq(bin_vals.map(&.as(Bytes?)))
+            dec[1][0].as(Utf8ViewArray).to_a.should eq(mixed_s)
+            dec[1][1].as(BinaryViewArray).to_a.should eq(mixed_b)
+          ensure
+            dec.each(&.release)
+          end
+        ensure
+          sweep_non_null.release
+          sweep_nullable.release
+        end
+
+        # 4. Inline-only column decodes with zero data_buffers (zero bulk data copy!)
+        inline_only_s = ["", "a", "ab", "1234", "exactly12chr", "short"]
+        inline_only_b = inline_only_s.map(&.to_slice)
+        inline_batch = RecordBatch.new(schema, [
+          Utf8ViewArray.from_values(inline_only_s, pool: pool).as(ColumnArray),
+          BinaryViewArray.from_values(inline_only_b, pool: pool).as(ColumnArray),
+        ])
+        begin
+          hdr, body = ArrowIpc.encode_record_batch_parts(inline_batch, pool)
+          dec = ArrowIpc.decode_record_batch_parts(hdr, body, schema, pool)
+          begin
+            dec_s = dec[0].as(Utf8ViewArray)
+            dec_b = dec[1].as(BinaryViewArray)
+            dec_s.data_buffers.should be_empty
+            dec_b.data_buffers.should be_empty
+            dec_s.to_a.should eq(inline_only_s.map(&.as(String?)))
+            dec_b.to_a.should eq(inline_only_b.map(&.as(Bytes?)))
+          ensure
+            dec.release
+          end
+        ensure
+          inline_batch.release
+        end
+      end
+    end
+
+    it "round-trips sliced Utf8ViewArray and BinaryViewArray batches at byte-aligned and odd bit offsets" do
+      with_checked_pool do |pool|
+        schema = Schema.new([
+          Field.new("s_nn", DataType.utf8_view, nullable: false),
+          Field.new("s_null", DataType.utf8_view, nullable: true),
+          Field.new("b_null", DataType.binary_view, nullable: true),
+        ])
+
+        n = 40
+        s_nn = Array(String).new(n) { |i| i % 2 == 0 ? "inl-#{i}" : "outline-string-value-number-#{i}" }
+        s_null = Array(String?).new(n) do |i|
+          if i % 4 == 0
+            nil
+          elsif i % 3 == 0
+            "x#{i}"
+          else
+            "nullable-outline-payload-#{i}-end"
+          end
+        end
+        b_null = Array(Bytes?).new(n) do |i|
+          if i % 5 == 0
+            nil
+          elsif i % 2 == 0
+            Bytes[0xDE_u8, 0xAD_u8, i.to_u8]
+          else
+            Bytes.new(20) { |j| ((i + j) & 0xFF).to_u8 }
+          end
+        end
+
+        full = RecordBatch.new(schema, [
+          Utf8ViewArray.from_values(s_nn, pool: pool).as(ColumnArray),
+          Utf8ViewArray.from_nullable(s_null, pool: pool).as(ColumnArray),
+          BinaryViewArray.from_nullable(b_null, pool: pool).as(ColumnArray),
+        ])
+
+        begin
+          # Slice at odd bit offset (3), byte-aligned offset (8), and cross-byte odd offset (13)
+          [{3, 19}, {8, 16}, {13, 21}].each do |offset, len|
+            sliced = full.slice(offset, len)
+            begin
+              bytes = ArrowIpc.encode_stream(schema, [sliced], pool)
+              _, dec = ArrowIpc.decode_stream(bytes, pool)
+              begin
+                dec.size.should eq(1)
+                d = dec[0]
+                d.row_count.should eq(len)
+                d[0].as(Utf8ViewArray).to_a.should eq(s_nn[offset, len].map(&.as(String?)))
+                d[1].as(Utf8ViewArray).to_a.should eq(s_null[offset, len])
+                d[2].as(BinaryViewArray).to_a.should eq(b_null[offset, len])
+              ensure
+                dec.each(&.release)
+              end
+            ensure
+              sliced.release
+            end
+          end
+        ensure
+          full.release
+        end
+      end
+    end
+
+    it "round-trips large 10k-row batches with multi-block outline strings and wide schemas without leaks" do
+      with_checked_pool do |pool|
+        # 1. 10k-row batch spanning multiple 64 KiB Utf8View data_buffers
+        schema = Schema.new([
+          Field.new("id", DataType.int64, nullable: false),
+          Field.new("svc", DataType.utf8_view, nullable: false),
+          Field.new("span", DataType.utf8_view, nullable: true),
+          Field.new("trace_id", DataType.utf8_view, nullable: false),
+          Field.new("payload", DataType.binary_view, nullable: true),
+        ])
+
+        n = 10_000
+        ids = Array(Int64).new(n, &.to_i64)
+        svcs = Array(String).new(n) { |i| "svc-#{i % 100}" } # all inline <= 12B
+        spans = Array(String?).new(n) do |i|
+          if i % 11 == 0
+            nil
+          elsif i % 3 == 0
+            "GET /ok"
+          else
+            "POST /api/v1/checkout/orders/#{i}"
+          end
+        end
+        traces = Array(String).new(n) { |i| sprintf("%032x", i) } # 320 KiB -> 5x 64 KiB blocks
+        payloads = Array(Bytes?).new(n) do |i|
+          if i % 9 == 0
+            nil
+          elsif i % 2 == 0
+            Bytes[i.to_u8!, (i >> 8).to_u8!, 0x00_u8, 0xFF_u8]
+          else
+            Bytes.new(24) { |j| ((i + j) & 0xFF).to_u8 }
+          end
+        end
+
+        batch = RecordBatch.new(schema, [
+          Int64Array.from_values(ids, pool: pool).as(ColumnArray),
+          Utf8ViewArray.from_values(svcs, pool: pool).as(ColumnArray),
+          Utf8ViewArray.from_nullable(spans, pool: pool).as(ColumnArray),
+          Utf8ViewArray.from_values(traces, pool: pool).as(ColumnArray),
+          BinaryViewArray.from_nullable(payloads, pool: pool).as(ColumnArray),
+        ])
+
+        begin
+          # Stream round-trip
+          stream_bytes = ArrowIpc.encode_stream(schema, [batch], pool)
+          _, dec_stream = ArrowIpc.decode_stream(stream_bytes, pool)
+          begin
+            d = dec_stream[0]
+            d.row_count.should eq(n)
+            d[0].as(Int64Array).to_a.should eq(ids.map(&.as(Int64?)))
+            d[1].as(Utf8ViewArray).data_buffers.should be_empty
+            d[1].as(Utf8ViewArray).to_a.should eq(svcs.map(&.as(String?)))
+            d[2].as(Utf8ViewArray).to_a.should eq(spans)
+            d[3].as(Utf8ViewArray).data_buffers.size.should eq(1)
+            d[3].as(Utf8ViewArray).to_a.should eq(traces.map(&.as(String?)))
+            d[4].as(BinaryViewArray).to_a.should eq(payloads)
+          ensure
+            dec_stream.each(&.release)
+          end
+
+          # Split-parts (Flight) round-trip
+          hdr, body = ArrowIpc.encode_record_batch_parts(batch, pool)
+          dec_parts = ArrowIpc.decode_record_batch_parts(hdr, body, schema, pool)
+          begin
+            dec_parts.row_count.should eq(n)
+            dec_parts[2].as(Utf8ViewArray).to_a.should eq(spans)
+            dec_parts[3].as(Utf8ViewArray).to_a.should eq(traces.map(&.as(String?)))
+            dec_parts[4].as(BinaryViewArray).to_a.should eq(payloads)
+          ensure
+            dec_parts.release
+          end
+        ensure
+          batch.release
+        end
+
+        # 2. Wide schema (60 string columns -> RecordBatch Flatbuffer > 2048B stack buffer fallback)
+        wide_fields = Array(Field).new(60) { |c| Field.new("c#{c}", DataType.utf8_view, nullable: true) }
+        wide_schema = Schema.new(wide_fields)
+        wide_cols = Array(ColumnArray).new(60) do |c|
+          Utf8ViewArray.from_nullable(["short-#{c}", nil, "longer-column-value-#{c}-payload"], pool: pool).as(ColumnArray)
+        end
+        wide_batch = RecordBatch.new(wide_schema, wide_cols)
+        begin
+          wide_bytes = ArrowIpc.encode_stream(wide_schema, [wide_batch], pool)
+          dec_ws, dec_wb = ArrowIpc.decode_stream(wide_bytes, pool)
+          begin
+            dec_ws.size.should eq(60)
+            dec_wb.size.should eq(1)
+            dec_wb[0].row_count.should eq(3)
+            dec_wb[0][0].as(Utf8ViewArray).to_a.should eq(["short-0", nil, "longer-column-value-0-payload"])
+            dec_wb[0][59].as(Utf8ViewArray).to_a.should eq(["short-59", nil, "longer-column-value-59-payload"])
+          ensure
+            dec_wb.each(&.release)
+          end
+        ensure
+          wide_batch.release
+        end
+      end
+    end
+
+    it "decodes LargeUtf8 (64-bit offsets) and rejects corrupt offsets without leaking pool memory" do
+      with_checked_pool do |pool|
+        schema = Schema.new([Field.new("s", DataType.utf8_view, nullable: true)])
+        # Build a valid Arrow RecordBatch message with 64-bit LargeUtf8 offsets: ["hi", nil, "long-large-utf8-string!"]
+        s0 = "hi"
+        s2 = "long-large-utf8-string!"
+        data_bytes = (s0 + s2).to_slice
+        val_bytes = Bytes[0b0000_0101_u8] # row 0 valid, row 1 null, row 2 valid
+        off_bytes = Bytes.new(4 * 8, 0_u8)
+        IO::ByteFormat::LittleEndian.encode(0_i64, off_bytes[0, 8])
+        IO::ByteFormat::LittleEndian.encode(s0.bytesize.to_i64, off_bytes[8, 8])
+        IO::ByteFormat::LittleEndian.encode(s0.bytesize.to_i64, off_bytes[16, 8])
+        IO::ByteFormat::LittleEndian.encode((s0.bytesize + s2.bytesize).to_i64, off_bytes[24, 8])
+
+        val_off = 0_i64
+        off_off = ArrowIpc.align8(val_bytes.size.to_i64)
+        data_off = off_off + ArrowIpc.align8(off_bytes.size.to_i64)
+        body_len = data_off + ArrowIpc.align8(data_bytes.size.to_i64)
+
+        body = Bytes.new(body_len.to_i32, 0_u8)
+        val_bytes.copy_to(body[val_off.to_i32, val_bytes.size])
+        off_bytes.copy_to(body[off_off.to_i32, off_bytes.size])
+        data_bytes.copy_to(body[data_off.to_i32, data_bytes.size])
+
+        nodes = [ArrowIpc::FieldNode.new(3_i64, 1_i64)]
+        buffers = [
+          ArrowIpc::BufferMeta.new(val_off, val_bytes.size.to_i64),
+          ArrowIpc::BufferMeta.new(off_off, off_bytes.size.to_i64),
+          ArrowIpc::BufferMeta.new(data_off, data_bytes.size.to_i64),
+        ]
+        hdr = ArrowIpc::MetadataCodec.encode_record_batch_message(3_i64, nodes, buffers, body_len)
+
+        dec = ArrowIpc.decode_record_batch_parts(hdr, body, schema, pool)
+        begin
+          dec[0].as(Utf8ViewArray).to_a.should eq(["hi", nil, "long-large-utf8-string!"])
+        ensure
+          dec.release
+        end
+
+        # Corrupt offset exceeding data_bytes.size must raise cleanly with 0 leaked bytes
+        bad_body = body.dup
+        IO::ByteFormat::LittleEndian.encode(9999_i64, bad_body[off_off.to_i32 + 24, 8])
+        expect_raises(Querious::Error, /out of bounds/) do
+          ArrowIpc.decode_record_batch_parts(hdr, bad_body, schema, pool)
+        end
+      end
+    end
+  end
 end
