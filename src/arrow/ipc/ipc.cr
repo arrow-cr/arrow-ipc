@@ -1113,11 +1113,11 @@ module Arrow
         body_offset = push_validity(col, buffers, chunks, body_offset, temp_buffers, pool)
 
         src_offsets = col.offsets_ptr
-        base = col.length > 0 ? src_offsets[col.offset] : 0_i32
-        end_idx = col.length > 0 ? src_offsets[col.offset + col.length] : 0_i32
+        base = col.length > 0 ? src_offsets[0] : 0_i32
+        end_idx = col.length > 0 ? src_offsets[col.length] : 0_i32
 
         if base == 0
-          off_bytes = Bytes.new((src_offsets + col.offset).as(Pointer(UInt8)), (col.length + 1) * 4)
+          off_bytes = Bytes.new(src_offsets.as(Pointer(UInt8)), (col.length + 1) * 4)
           body_offset = push_buffer(off_bytes, buffers, chunks, body_offset)
         else
           norm_buf = Arrow::AlignedBuffer.allocate((col.length.to_i64 + 1_i64) * 4_i64, pool: pool, zero: false)
@@ -1127,13 +1127,13 @@ module Arrow
             i = 0
             n_off = col.length + 1
             while i < n_off
-              dst_offsets[i] = src_offsets[col.offset + i] - base
+              dst_offsets[i] = src_offsets[i] - base
               i += 1
             end
           {% else %}
             norm_slice = norm_buf.to_slice
             (col.length + 1).times do |i|
-              val = src_offsets[col.offset + i] - base
+              val = src_offsets[i] - base
               IO::ByteFormat::LittleEndian.encode(val, norm_slice[i * 4, 4])
             end
           {% end %}
