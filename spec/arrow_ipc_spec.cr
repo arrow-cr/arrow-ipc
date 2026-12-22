@@ -1,11 +1,10 @@
 require "./spec_helper"
 
-include Querious
-include Querious::Columnar
+include Arrow
 
-describe Querious::ArrowIpc::FlatBuffers do
+describe Arrow::IPC::FlatBuffers do
   it "round-trips scalars, defaults, strings, nested tables, vectors, and structs" do
-    fb = ArrowIpc::FlatBuffers::Builder.new(32) # intentionally small to exercise buffer growth
+    fb = IPC::FlatBuffers::Builder.new(32) # intentionally small to exercise buffer growth
 
     # Build two child tables (also exercises vtable deduplication)
     c1_name = fb.create_string("alpha")
@@ -53,7 +52,7 @@ describe Querious::ArrowIpc::FlatBuffers do
     root_off = fb.end_object
     bytes = fb.finish(root_off)
 
-    tbl = ArrowIpc::FlatBuffers::Table.root(bytes)
+    tbl = IPC::FlatBuffers::Table.root(bytes)
     tbl.get_string(0).should eq("hello flatbuffers 🚀")
     tbl.get_bool(1, false).should be_true
     tbl.get_i16(2, 0_i16).should eq(-123_i16)
@@ -85,7 +84,7 @@ describe Querious::ArrowIpc::FlatBuffers do
   end
 end
 
-describe Querious::ArrowIpc do
+describe Arrow::IPC do
   describe "Arrow IPC Stream wire format" do
     it "emits exact V5 continuation markers, 8-byte alignment, and EOS marker" do
       with_checked_pool do |pool|
@@ -100,7 +99,7 @@ describe Querious::ArrowIpc do
         ])
 
         begin
-          bytes = ArrowIpc.encode_stream(schema, [b1], pool)
+          bytes = IPC.encode_stream(schema, [b1], pool)
 
           # Verify leading continuation marker 0xFFFFFFFF
           IO::ByteFormat::LittleEndian.decode(UInt32, bytes[0, 4]).should eq(0xFFFFFFFF_u32)
@@ -108,15 +107,15 @@ describe Querious::ArrowIpc do
           (schema_meta_len % 8).should eq(0)
 
           # Inspect Schema Message flatbuffer
-          schema_msg = ArrowIpc::FlatBuffers::Table.root(bytes[8, schema_meta_len])
-          schema_msg.get_i16(0).should eq(ArrowIpc::METADATA_VERSION_V5)
-          schema_msg.get_u8(1).should eq(ArrowIpc::MESSAGE_HEADER_SCHEMA)
+          schema_msg = IPC::FlatBuffers::Table.root(bytes[8, schema_meta_len])
+          schema_msg.get_i16(0).should eq(IPC::METADATA_VERSION_V5)
+          schema_msg.get_u8(1).should eq(IPC::MESSAGE_HEADER_SCHEMA)
           schema_msg.get_i64(3).should eq(0_i64)
 
           # Verify Utf8View is encoded as standard Arrow Utf8 (type_type == 5)
           schema_tbl = schema_msg.get_table(2).not_nil!
           fields = schema_tbl.get_table_vector(1)
-          fields[1].get_u8(2).should eq(ArrowIpc::ARROW_TYPE_UTF8)
+          fields[1].get_u8(2).should eq(IPC::ARROW_TYPE_UTF8)
 
           # Next message sits at 8-byte aligned offset right after schema message
           rb_pos = 8 + schema_meta_len
@@ -125,15 +124,15 @@ describe Querious::ArrowIpc do
           rb_meta_len = IO::ByteFormat::LittleEndian.decode(Int32, bytes[rb_pos + 4, 4])
           (rb_meta_len % 8).should eq(0)
 
-          rb_msg = ArrowIpc::FlatBuffers::Table.root(bytes[rb_pos + 8, rb_meta_len])
-          rb_msg.get_i16(0).should eq(ArrowIpc::METADATA_VERSION_V5)
-          rb_msg.get_u8(1).should eq(ArrowIpc::MESSAGE_HEADER_RECORD_BATCH)
+          rb_msg = IPC::FlatBuffers::Table.root(bytes[rb_pos + 8, rb_meta_len])
+          rb_msg.get_i16(0).should eq(IPC::METADATA_VERSION_V5)
+          rb_msg.get_u8(1).should eq(IPC::MESSAGE_HEADER_RECORD_BATCH)
           body_len = rb_msg.get_i64(3)
           (body_len % 8).should eq(0)
 
           # Verify every buffer offset in RecordBatch is 8-byte aligned
           rb_hdr = rb_msg.get_table(2).not_nil!
-          _, _, buffers = ArrowIpc::MetadataCodec.parse_record_batch_meta(rb_hdr)
+          _, _, buffers = IPC::MetadataCodec.parse_record_batch_meta(rb_hdr)
           buffers.size.should eq(5) # id: [val, data] + name: [val, offsets, data]
           buffers.each { |buf| (buf.offset % 8).should eq(0_i64) }
 
@@ -144,7 +143,7 @@ describe Querious::ArrowIpc do
           IO::ByteFormat::LittleEndian.decode(Int32, bytes[eos_pos + 4, 4]).should eq(0)
 
           # Decode and verify values
-          dec_schema, dec_batches = ArrowIpc.decode_stream(bytes, pool)
+          dec_schema, dec_batches = IPC.decode_stream(bytes, pool)
           begin
             dec_schema.should eq(schema)
             dec_batches.size.should eq(1)
@@ -186,7 +185,7 @@ describe Querious::ArrowIpc do
           Field.new("c_list_i64", DataType.list(DataType.int64), nullable: true),
           Field.new("c_list_str", DataType.list(DataType.utf8_view), nullable: true),
           Field.new("c_struct", struct_dt, nullable: true),
-        ], metadata: {"producer" => "querious-arrow-ipc"})
+        ], metadata: {"producer" => "arrow-ipc"})
 
         make_batch = ->(seed : Int32) do
           sx = Int32Array.from_nullable([seed, nil, seed + 2], pool: pool)
@@ -223,16 +222,16 @@ describe Querious::ArrowIpc do
 
         begin
           io = IO::Memory.new
-          writer = ArrowIpc::StreamWriter.new(io, schema, pool)
+          writer = IPC::StreamWriter.new(io, schema, pool)
           writer.write_schema
           writer.write_batch(b1)
           writer.write_batch(b2)
           writer.finish
 
-          reader = ArrowIpc::StreamReader.new(IO::Memory.new(io.to_slice, writable: false))
+          reader = IPC::StreamReader.new(IO::Memory.new(io.to_slice, writable: false))
           dec_schema = reader.read_schema
           dec_schema.should eq(schema)
-          dec_schema.metadata.should eq({"producer" => "querious-arrow-ipc"})
+          dec_schema.metadata.should eq({"producer" => "arrow-ipc"})
 
           out1 = reader.read_batch(pool).not_nil!
           out2 = reader.read_batch(pool).not_nil!
@@ -328,8 +327,8 @@ describe Querious::ArrowIpc do
         # Slice starting at odd bit offset 3 (non-byte-aligned bit_offset!)
         sliced = full.slice(3, 5)
         begin
-          bytes = ArrowIpc.encode_stream(schema, [sliced], pool)
-          _, decoded = ArrowIpc.decode_stream(bytes, pool)
+          bytes = IPC.encode_stream(schema, [sliced], pool)
+          _, decoded = IPC.decode_stream(bytes, pool)
           begin
             decoded.size.should eq(1)
             d = decoded[0]
@@ -381,8 +380,8 @@ describe Querious::ArrowIpc do
         filtered = base.with_selection(sel, pool)
 
         begin
-          bytes = ArrowIpc.encode_stream(schema, [filtered], pool)
-          dec_schema, dec_batches = ArrowIpc.decode_stream(bytes, pool)
+          bytes = IPC.encode_stream(schema, [filtered], pool)
+          dec_schema, dec_batches = IPC.decode_stream(bytes, pool)
           begin
             dec_schema.should eq(schema)
             dec_batches.size.should eq(1)
@@ -423,8 +422,8 @@ describe Querious::ArrowIpc do
         ])
 
         # 0-batch empty stream
-        empty_bytes = ArrowIpc.encode_stream(schema, [] of RecordBatch, pool)
-        e_schema, e_batches = ArrowIpc.decode_stream(empty_bytes, pool)
+        empty_bytes = IPC.encode_stream(schema, [] of RecordBatch, pool)
+        e_schema, e_batches = IPC.decode_stream(empty_bytes, pool)
         e_schema.should eq(schema)
         e_batches.should be_empty
 
@@ -448,8 +447,8 @@ describe Querious::ArrowIpc do
         ])
 
         begin
-          bytes = ArrowIpc.encode_stream(schema, [batch], pool)
-          d_schema, d_batches = ArrowIpc.decode_stream(bytes, pool)
+          bytes = IPC.encode_stream(schema, [batch], pool)
+          d_schema, d_batches = IPC.decode_stream(bytes, pool)
           begin
             d_schema.should eq(schema)
             d_batches.size.should eq(1)
@@ -495,6 +494,46 @@ describe Querious::ArrowIpc do
         end
       end
     end
+
+    it "writes Arrow::BatchStream via StreamWriter.write_stream and FileWriter.write_stream" do
+      with_checked_pool do |pool|
+        schema = Schema.new([
+          Field.new("id", DataType.int64, nullable: false),
+          Field.new("label", DataType.utf8_view, nullable: false),
+        ])
+
+        b1 = RecordBatch.new(schema, [
+          Int64Array.from_values([1_i64, 2_i64], pool: pool).as(ColumnArray),
+          Utf8ViewArray.from_values(["a", "b"], pool: pool).as(ColumnArray),
+        ])
+        b2 = RecordBatch.new(schema, [
+          Int64Array.from_values([3_i64], pool: pool).as(ColumnArray),
+          Utf8ViewArray.from_values(["c"], pool: pool).as(ColumnArray),
+        ])
+
+        stream_io = IO::Memory.new
+        rows_s = IPC::StreamWriter.write_stream(ArrayBatchStream.new(schema, [b1.retain, b2.retain]), stream_io, pool)
+        rows_s.should eq(3_i64)
+        s_schema, s_batches = IPC.decode_stream(stream_io.to_slice, pool)
+        begin
+          s_schema.should eq(schema)
+          s_batches.sum(&.row_count).should eq(3)
+        ensure
+          s_batches.each(&.release)
+        end
+
+        file_io = IO::Memory.new
+        rows_f = IPC::FileWriter.write_stream(ArrayBatchStream.new(schema, [b1, b2]), file_io, pool)
+        rows_f.should eq(3_i64)
+        f_schema, f_batches = IPC::FileReader.read_file(IO::Memory.new(file_io.to_slice, writable: false), pool)
+        begin
+          f_schema.should eq(schema)
+          f_batches.sum(&.row_count).should eq(3)
+        ensure
+          f_batches.each(&.release)
+        end
+      end
+    end
   end
 
   describe "Arrow IPC File (Feather v2) format" do
@@ -522,20 +561,20 @@ describe Querious::ArrowIpc do
 
         begin
           io = IO::Memory.new
-          ArrowIpc::FileWriter.write_file(io, schema, batches, pool)
+          IPC::FileWriter.write_file(io, schema, batches, pool)
           file_bytes = io.to_slice
 
           # Verify exact header "ARROW1\0\0" (8 bytes) and trailing "ARROW1" (6 bytes)
-          file_bytes[0, 8].should eq(ArrowIpc::FILE_HEADER_MAGIC)
-          file_bytes[file_bytes.size - 6, 6].should eq(ArrowIpc::FILE_MAGIC)
+          file_bytes[0, 8].should eq(IPC::FILE_HEADER_MAGIC)
+          file_bytes[file_bytes.size - 6, 6].should eq(IPC::FILE_MAGIC)
 
           # Verify footer length + parsed Footer & Block metadata
           footer_len = IO::ByteFormat::LittleEndian.decode(Int32, file_bytes[file_bytes.size - 10, 4])
           footer_len.should be > 0
 
           read_io = IO::Memory.new(file_bytes, writable: false)
-          footer = ArrowIpc::FileReader.read_footer(read_io)
-          footer.version.should eq(ArrowIpc::METADATA_VERSION_V5)
+          footer = IPC::FileReader.read_footer(read_io)
+          footer.version.should eq(IPC::METADATA_VERSION_V5)
           footer.schema.should eq(schema)
           footer.record_batches.size.should eq(3)
 
@@ -552,7 +591,7 @@ describe Querious::ArrowIpc do
           end
 
           # Random-access reads out of order: batch 2, then batch 0, then batch 1
-          reader = ArrowIpc::FileReader.new(IO::Memory.new(file_bytes, writable: false))
+          reader = IPC::FileReader.new(IO::Memory.new(file_bytes, writable: false))
           reader.num_record_batches.should eq(3)
 
           r2 = reader.read_batch(2, pool)
@@ -574,7 +613,7 @@ describe Querious::ArrowIpc do
           end
 
           # Full FileReader.read_file round-trip
-          dec_schema, dec_batches = ArrowIpc::FileReader.read_file(IO::Memory.new(file_bytes, writable: false), pool)
+          dec_schema, dec_batches = IPC::FileReader.read_file(IO::Memory.new(file_bytes, writable: false), pool)
           begin
             dec_schema.should eq(schema)
             dec_batches.size.should eq(3)
@@ -592,116 +631,21 @@ describe Querious::ArrowIpc do
       with_checked_pool do |pool|
         schema = Schema.new([Field.new("x", DataType.int64, nullable: false)])
         io = IO::Memory.new
-        ArrowIpc::FileWriter.write_file(io, schema, [] of RecordBatch, pool)
+        IPC::FileWriter.write_file(io, schema, [] of RecordBatch, pool)
         bytes = io.to_slice
 
-        dec_schema, dec_batches = ArrowIpc::FileReader.read_file(IO::Memory.new(bytes, writable: false), pool)
+        dec_schema, dec_batches = IPC::FileReader.read_file(IO::Memory.new(bytes, writable: false), pool)
         dec_schema.should eq(schema)
         dec_batches.should be_empty
 
-        expect_raises(Querious::Error, /header magic/) do
-          ArrowIpc::FileReader.read_footer(IO::Memory.new("NOTARROW12345678901234".to_slice, writable: false))
+        expect_raises(Arrow::Error, /header magic/) do
+          IPC::FileReader.read_footer(IO::Memory.new("NOTARROW12345678901234".to_slice, writable: false))
         end
 
         corrupt_tail = bytes.dup
         corrupt_tail[corrupt_tail.size - 1] = 'X'.ord.to_u8
-        expect_raises(Querious::Error, /trailing magic/) do
-          ArrowIpc::FileReader.read_footer(IO::Memory.new(corrupt_tail, writable: false))
-        end
-      end
-    end
-  end
-
-  describe "Session integration & SQL pushdown" do
-    it "supports write_arrow_ipc, register_arrow_ipc (file & stream), SQL projection, filter, and limit" do
-      with_checked_pool do |pool|
-        env = RuntimeEnv.new(memory_pool: pool)
-        session = Session.new(runtime_env: env)
-
-        schema = Schema.new([
-          Field.new("id", DataType.int64, nullable: false),
-          Field.new("region", DataType.utf8_view, nullable: false),
-          Field.new("amount", DataType.float64, nullable: true),
-          Field.new("active", DataType.boolean, nullable: false),
-        ])
-
-        b1 = RecordBatch.new(schema, [
-          Int64Array.from_values([1_i64, 2_i64, 3_i64], pool: pool).as(ColumnArray),
-          Utf8ViewArray.from_values(["us-east", "eu-west", "us-east"], pool: pool).as(ColumnArray),
-          Float64Array.from_nullable([10.5, nil, 42.0], pool: pool).as(ColumnArray),
-          BooleanArray.from_values([true, false, true], pool: pool).as(ColumnArray),
-        ])
-        b2 = RecordBatch.new(schema, [
-          Int64Array.from_values([4_i64, 5_i64], pool: pool).as(ColumnArray),
-          Utf8ViewArray.from_values(["ap-south-region-long", "us-east"], pool: pool).as(ColumnArray),
-          Float64Array.from_nullable([99.5, 25.0], pool: pool).as(ColumnArray),
-          BooleanArray.from_values([true, true], pool: pool).as(ColumnArray),
-        ])
-
-        begin
-          session.register_batches("src", schema, [b1, b2])
-
-          # Write Arrow IPC File format (.arrow)
-          rows_file = session.write_arrow_ipc(session.table("src"), "mem://sales.arrow", file_format: true)
-          rows_file.should eq(5_i64)
-
-          # Write Arrow IPC Stream format (.arrows)
-          rows_stream = session.write_arrow_ipc(session.table("src"), "mem://sales.arrows", file_format: false)
-          rows_stream.should eq(5_i64)
-
-          tbl_file = session.register_arrow_ipc("sales_file", "mem://sales.arrow")
-          tbl_file.file_format?.should be_true
-
-          tbl_stream = session.register_arrow_ipc("sales_stream", "mem://sales.arrows")
-          tbl_stream.file_format?.should be_false
-
-          # Verify projection & limit pushdown in physical plan
-          plan_proj = session.sql("SELECT id, amount FROM sales_file LIMIT 2")
-          phys_proj = session.create_physical_plan(plan_proj)
-          explain_str = phys_proj.explain
-          explain_str.should contain("ArrowIpcScanExec(file)")
-          explain_str.should contain("projection=[id, amount]")
-          explain_str.should contain("fetch=2")
-
-          # Execute SQL with projection + filter on both file & stream tables
-          ["sales_file", "sales_stream"].each do |tbl_name|
-            res = session.collect(
-              session.sql("SELECT id, region, amount FROM #{tbl_name} WHERE region = 'us-east' AND amount > 20.0 ORDER BY id")
-            )
-            begin
-              ids = [] of Int64?
-              regions = [] of String?
-              amounts = [] of Float64?
-              res.each do |rb|
-                dense = rb.filtered? ? Kernels.compact(rb, pool) : rb.retain
-                begin
-                  ids.concat(dense[0].as(Int64Array).to_a)
-                  regions.concat(dense[1].as(Utf8ViewArray).to_a)
-                  amounts.concat(dense[2].as(Float64Array).to_a)
-                ensure
-                  dense.release
-                end
-              end
-              ids.should eq([3_i64, 5_i64])
-              regions.should eq(["us-east", "us-east"])
-              amounts.should eq([42.0, 25.0])
-            ensure
-              res.each(&.release)
-            end
-          end
-
-          # Execute LIMIT query (tests fetch pushdown & leak-free early stop across batches)
-          limited = session.collect(session.sql("SELECT id, amount FROM sales_file LIMIT 2"))
-          begin
-            total_rows = limited.sum(&.row_count)
-            total_rows.should eq(2)
-            limited[0].schema.column_names.should eq(["id", "amount"])
-          ensure
-            limited.each(&.release)
-          end
-        ensure
-          b1.release
-          b2.release
+        expect_raises(Arrow::Error, /trailing magic/) do
+          IPC::FileReader.read_footer(IO::Memory.new(corrupt_tail, writable: false))
         end
       end
     end
@@ -722,24 +666,24 @@ describe Querious::ArrowIpc do
       ])
 
       # 1. Encapsulated IPC v5 Schema (FlightInfo.schema / ActionCreatePreparedStatementResult)
-      enc_v5 = ArrowIpc.encode_schema_message(schema)
+      enc_v5 = IPC.encode_schema_message(schema)
       IO::ByteFormat::LittleEndian.decode(UInt32, enc_v5[0, 4]).should eq(0xFFFFFFFF_u32)
       padded_len = IO::ByteFormat::LittleEndian.decode(Int32, enc_v5[4, 4])
       (padded_len % 8).should eq(0)
       enc_v5.size.should eq(8 + padded_len)
-      ArrowIpc.decode_schema_message(enc_v5).should eq(schema)
+      IPC.decode_schema_message(enc_v5).should eq(schema)
 
       # 2. Raw Flatbuffer Message(Schema) (FlightData.data_header)
-      raw_fb = ArrowIpc.encode_schema_flatbuffer(schema)
+      raw_fb = IPC.encode_schema_flatbuffer(schema)
       IO::ByteFormat::LittleEndian.decode(UInt32, raw_fb[0, 4]).should_not eq(0xFFFFFFFF_u32)
-      ArrowIpc.message_header_type(raw_fb).should eq(ArrowIpc::MESSAGE_HEADER_SCHEMA)
-      ArrowIpc.decode_schema_message(raw_fb).should eq(schema)
+      IPC.message_header_type(raw_fb).should eq(IPC::MESSAGE_HEADER_SCHEMA)
+      IPC.decode_schema_message(raw_fb).should eq(schema)
 
       # 3. Legacy IPC v4 length-prefixed Message(Schema)
       v4 = Bytes.new(4 + raw_fb.size)
       IO::ByteFormat::LittleEndian.encode(raw_fb.size.to_i32, v4[0, 4])
       raw_fb.copy_to(v4[4, raw_fb.size])
-      ArrowIpc.decode_schema_message(v4).should eq(schema)
+      IPC.decode_schema_message(v4).should eq(schema)
     end
 
     it "round-trips encode_record_batch_parts / decode_record_batch_parts across Null, BinaryView, Decimal128, Map, Dictionary, and 0-row batches" do
@@ -756,23 +700,13 @@ describe Querious::ArrowIpc do
         ])
 
         # Build BinaryView with real binary (non-UTF8) bytes + null
-        bv_builder = Utf8ViewArrayBuilder.new(2, pool: pool)
-        bv_builder.append_bytes(Bytes[0xFF_u8, 0x00_u8, 0xFE_u8, 0x42_u8])
-        bv_builder.append_null
-        bv_utf8 = bv_builder.finish
-        bin_col = SchemaEvolution::BinaryViewNullArray.new(
-          bv_utf8.views.retain,
-          bv_utf8.data_buffers.map(&.retain),
-          bv_utf8.length,
-          bv_utf8.validity.try(&.retain),
-        )
-        bv_utf8.release
+        bin_col = BinaryViewArray.from_nullable([Bytes[0xFF_u8, 0x00_u8, 0xFE_u8, 0x42_u8], nil], pool: pool)
 
         # Build Decimal128 column with 2 rows (1 non-null, 1 null)
         dec_buf = AlignedBuffer.allocate(32, pool: pool, zero: true)
         IO::ByteFormat::LittleEndian.encode(12345_i64, Bytes.new(dec_buf.data_ptr, 8))
         dec_valid = ValidityBitmap.from_bools([true, false], pool: pool)
-        dec_col = SchemaEvolution::Decimal128NullArray.new(dec_buf, 2, dec_valid, dec_dt)
+        dec_col = Decimal128Array.new(dec_buf, 2, dec_valid, dec_dt)
 
         # Build Map<Utf8View, Int64> column: [{"a" => 10, "b" => 20}, nil]
         map_offsets = AlignedBuffer.allocate(12, pool: pool, zero: true)
@@ -783,10 +717,10 @@ describe Querious::ArrowIpc do
         m_vals = Int64Array.from_nullable([10_i64, 20_i64], pool: pool)
         m_entries = StructArray.new(["key", "value"], [m_keys.as(ColumnArray), m_vals.as(ColumnArray)], 2, nil)
         map_valid = ValidityBitmap.from_bools([true, false], pool: pool)
-        map_col = ListArray.new(map_offsets, m_entries, 2, map_valid, 0, map_dt)
+        map_col = MapArray.new(map_offsets, m_entries, 2, map_valid, 0, map_dt)
 
         batch = RecordBatch.new(schema, [
-          SchemaEvolution::NullColumnArray.new(2).as(ColumnArray),
+          NullColumnArray.new(2).as(ColumnArray),
           bin_col.as(ColumnArray),
           dec_col.as(ColumnArray),
           map_col.as(ColumnArray),
@@ -795,37 +729,37 @@ describe Querious::ArrowIpc do
         ])
 
         begin
-          header_fb, body = ArrowIpc.encode_record_batch_parts(batch, pool)
+          header_fb, body = IPC.encode_record_batch_parts(batch, pool)
 
           # Verify FlightData.data_header is a raw Flatbuffer Message(RecordBatch)
           IO::ByteFormat::LittleEndian.decode(UInt32, header_fb[0, 4]).should_not eq(0xFFFFFFFF_u32)
-          ArrowIpc.message_header_type(header_fb).should eq(ArrowIpc::MESSAGE_HEADER_RECORD_BATCH)
-          msg_tbl = ArrowIpc::FlatBuffers::Table.root(header_fb)
-          msg_tbl.get_i16(0).should eq(ArrowIpc::METADATA_VERSION_V5)
+          IPC.message_header_type(header_fb).should eq(IPC::MESSAGE_HEADER_RECORD_BATCH)
+          msg_tbl = IPC::FlatBuffers::Table.root(header_fb)
+          msg_tbl.get_i16(0).should eq(IPC::METADATA_VERSION_V5)
           msg_tbl.get_i64(3).should eq(body.size.to_i64)
           (body.size % 8).should eq(0)
 
-          decoded = ArrowIpc.decode_record_batch_parts(header_fb, body, schema, pool)
+          decoded = IPC.decode_record_batch_parts(header_fb, body, schema, pool)
           begin
             decoded.row_count.should eq(2)
             decoded[0].data_type.should eq(DataType.null)
             decoded[0].null_count.should eq(2)
 
-            dec_bin = decoded[1].as(SchemaEvolution::BinaryViewNullArray)
+            dec_bin = decoded[1].as(BinaryViewArray)
             dec_bin.data_type.should eq(DataType.binary_view)
             dec_bin.raw_bytes(0).should eq(Bytes[0xFF_u8, 0x00_u8, 0xFE_u8, 0x42_u8])
             dec_bin.null?(1).should be_true
 
-            dec_d = decoded[2].as(SchemaEvolution::Decimal128NullArray)
+            dec_d = decoded[2].as(Decimal128Array)
             dec_d.data_type.should eq(dec_dt)
             IO::ByteFormat::LittleEndian.decode(Int64, Bytes.new(dec_d.values.data_ptr, 8)).should eq(12345_i64)
             dec_d.null?(1).should be_true
 
-            dec_m = decoded[3].as(ListArray)
+            dec_m = decoded[3].as(MapArray)
             dec_m.data_type.should eq(map_dt)
             dec_m.value_range(0).should eq({0, 2})
             dec_m.null?(1).should be_true
-            dec_entries = dec_m.values.as(StructArray)
+            dec_entries = dec_m.entries
             dec_entries.children[0].as(Utf8ViewArray).to_a.should eq(["a", "b"])
             dec_entries.children[1].as(Int64Array).to_a.should eq([10_i64, 20_i64])
 
@@ -842,10 +776,10 @@ describe Querious::ArrowIpc do
           dict_schema = Schema.new([Field.new("svc", dict_col.data_type, nullable: true)])
           dict_batch = RecordBatch.new(dict_schema, [dict_col.as(ColumnArray)])
           begin
-            wire_schema = ArrowIpc.decode_schema_message(ArrowIpc.encode_schema_flatbuffer(dict_schema))
+            wire_schema = IPC.decode_schema_message(IPC.encode_schema_flatbuffer(dict_schema))
             wire_schema[0].data_type.should eq(DataType.utf8_view)
-            dh, db = ArrowIpc.encode_record_batch_parts(dict_batch, pool)
-            dec_utf8_batch = ArrowIpc.decode_record_batch_parts(dh, db, wire_schema, pool)
+            dh, db = IPC.encode_record_batch_parts(dict_batch, pool)
+            dec_utf8_batch = IPC.decode_record_batch_parts(dh, db, wire_schema, pool)
             begin
               dec_utf8_batch[0].as(Utf8ViewArray).to_a.should eq(["svc-a", "svc-b", nil, "svc-a"])
             ensure
@@ -859,9 +793,9 @@ describe Querious::ArrowIpc do
           empty_schema = Schema.new([Field.new("v", DataType.int64, nullable: false)])
           empty_batch = RecordBatch.new(empty_schema, [Int64Array.from_values([] of Int64, pool: pool).as(ColumnArray)])
           begin
-            eh, eb = ArrowIpc.encode_record_batch_parts(empty_batch, pool)
+            eh, eb = IPC.encode_record_batch_parts(empty_batch, pool)
             eb.should be_empty
-            dec_empty = ArrowIpc.decode_record_batch_parts(eh, eb, empty_schema, pool)
+            dec_empty = IPC.decode_record_batch_parts(eh, eb, empty_schema, pool)
             begin
               dec_empty.row_count.should eq(0)
             ensure
@@ -890,8 +824,8 @@ describe Querious::ArrowIpc do
           BinaryViewArray.from_values([] of Bytes, pool: pool).as(ColumnArray),
         ])
         begin
-          bytes = ArrowIpc.encode_stream(schema, [empty_batch], pool)
-          _, dec = ArrowIpc.decode_stream(bytes, pool)
+          bytes = IPC.encode_stream(schema, [empty_batch], pool)
+          _, dec = IPC.decode_stream(bytes, pool)
           begin
             dec.size.should eq(1)
             dec[0].row_count.should eq(0)
@@ -912,8 +846,8 @@ describe Querious::ArrowIpc do
           BinaryViewArray.from_nullable(all_null_b, pool: pool).as(ColumnArray),
         ])
         begin
-          bytes = ArrowIpc.encode_stream(schema, [null_batch], pool)
-          _, dec = ArrowIpc.decode_stream(bytes, pool)
+          bytes = IPC.encode_stream(schema, [null_batch], pool)
+          _, dec = IPC.decode_stream(bytes, pool)
           begin
             dec[0].row_count.should eq(17)
             dec[0][0].as(Utf8ViewArray).null_count.should eq(17)
@@ -964,8 +898,8 @@ describe Querious::ArrowIpc do
         ])
 
         begin
-          bytes = ArrowIpc.encode_stream(schema, [sweep_non_null, sweep_nullable], pool)
-          _, dec = ArrowIpc.decode_stream(bytes, pool)
+          bytes = IPC.encode_stream(schema, [sweep_non_null, sweep_nullable], pool)
+          _, dec = IPC.decode_stream(bytes, pool)
           begin
             dec.size.should eq(2)
             dec[0][0].as(Utf8ViewArray).to_a.should eq(str_vals.map(&.as(String?)))
@@ -988,8 +922,8 @@ describe Querious::ArrowIpc do
           BinaryViewArray.from_values(inline_only_b, pool: pool).as(ColumnArray),
         ])
         begin
-          hdr, body = ArrowIpc.encode_record_batch_parts(inline_batch, pool)
-          dec = ArrowIpc.decode_record_batch_parts(hdr, body, schema, pool)
+          hdr, body = IPC.encode_record_batch_parts(inline_batch, pool)
+          dec = IPC.decode_record_batch_parts(hdr, body, schema, pool)
           begin
             dec_s = dec[0].as(Utf8ViewArray)
             dec_b = dec[1].as(BinaryViewArray)
@@ -1046,8 +980,8 @@ describe Querious::ArrowIpc do
           [{3, 19}, {8, 16}, {13, 21}].each do |offset, len|
             sliced = full.slice(offset, len)
             begin
-              bytes = ArrowIpc.encode_stream(schema, [sliced], pool)
-              _, dec = ArrowIpc.decode_stream(bytes, pool)
+              bytes = IPC.encode_stream(schema, [sliced], pool)
+              _, dec = IPC.decode_stream(bytes, pool)
               begin
                 dec.size.should eq(1)
                 d = dec[0]
@@ -1112,8 +1046,8 @@ describe Querious::ArrowIpc do
 
         begin
           # Stream round-trip
-          stream_bytes = ArrowIpc.encode_stream(schema, [batch], pool)
-          _, dec_stream = ArrowIpc.decode_stream(stream_bytes, pool)
+          stream_bytes = IPC.encode_stream(schema, [batch], pool)
+          _, dec_stream = IPC.decode_stream(stream_bytes, pool)
           begin
             d = dec_stream[0]
             d.row_count.should eq(n)
@@ -1129,8 +1063,8 @@ describe Querious::ArrowIpc do
           end
 
           # Split-parts (Flight) round-trip
-          hdr, body = ArrowIpc.encode_record_batch_parts(batch, pool)
-          dec_parts = ArrowIpc.decode_record_batch_parts(hdr, body, schema, pool)
+          hdr, body = IPC.encode_record_batch_parts(batch, pool)
+          dec_parts = IPC.decode_record_batch_parts(hdr, body, schema, pool)
           begin
             dec_parts.row_count.should eq(n)
             dec_parts[2].as(Utf8ViewArray).to_a.should eq(spans)
@@ -1151,8 +1085,8 @@ describe Querious::ArrowIpc do
         end
         wide_batch = RecordBatch.new(wide_schema, wide_cols)
         begin
-          wide_bytes = ArrowIpc.encode_stream(wide_schema, [wide_batch], pool)
-          dec_ws, dec_wb = ArrowIpc.decode_stream(wide_bytes, pool)
+          wide_bytes = IPC.encode_stream(wide_schema, [wide_batch], pool)
+          dec_ws, dec_wb = IPC.decode_stream(wide_bytes, pool)
           begin
             dec_ws.size.should eq(60)
             dec_wb.size.should eq(1)
@@ -1183,24 +1117,24 @@ describe Querious::ArrowIpc do
         IO::ByteFormat::LittleEndian.encode((s0.bytesize + s2.bytesize).to_i64, off_bytes[24, 8])
 
         val_off = 0_i64
-        off_off = ArrowIpc.align8(val_bytes.size.to_i64)
-        data_off = off_off + ArrowIpc.align8(off_bytes.size.to_i64)
-        body_len = data_off + ArrowIpc.align8(data_bytes.size.to_i64)
+        off_off = IPC.align8(val_bytes.size.to_i64)
+        data_off = off_off + IPC.align8(off_bytes.size.to_i64)
+        body_len = data_off + IPC.align8(data_bytes.size.to_i64)
 
         body = Bytes.new(body_len.to_i32, 0_u8)
         val_bytes.copy_to(body[val_off.to_i32, val_bytes.size])
         off_bytes.copy_to(body[off_off.to_i32, off_bytes.size])
         data_bytes.copy_to(body[data_off.to_i32, data_bytes.size])
 
-        nodes = [ArrowIpc::FieldNode.new(3_i64, 1_i64)]
+        nodes = [IPC::FieldNode.new(3_i64, 1_i64)]
         buffers = [
-          ArrowIpc::BufferMeta.new(val_off, val_bytes.size.to_i64),
-          ArrowIpc::BufferMeta.new(off_off, off_bytes.size.to_i64),
-          ArrowIpc::BufferMeta.new(data_off, data_bytes.size.to_i64),
+          IPC::BufferMeta.new(val_off, val_bytes.size.to_i64),
+          IPC::BufferMeta.new(off_off, off_bytes.size.to_i64),
+          IPC::BufferMeta.new(data_off, data_bytes.size.to_i64),
         ]
-        hdr = ArrowIpc::MetadataCodec.encode_record_batch_message(3_i64, nodes, buffers, body_len)
+        hdr = IPC::MetadataCodec.encode_record_batch_message(3_i64, nodes, buffers, body_len)
 
-        dec = ArrowIpc.decode_record_batch_parts(hdr, body, schema, pool)
+        dec = IPC.decode_record_batch_parts(hdr, body, schema, pool)
         begin
           dec[0].as(Utf8ViewArray).to_a.should eq(["hi", nil, "long-large-utf8-string!"])
         ensure
@@ -1210,8 +1144,8 @@ describe Querious::ArrowIpc do
         # Corrupt offset exceeding data_bytes.size must raise cleanly with 0 leaked bytes
         bad_body = body.dup
         IO::ByteFormat::LittleEndian.encode(9999_i64, bad_body[off_off.to_i32 + 24, 8])
-        expect_raises(Querious::Error, /out of bounds/) do
-          ArrowIpc.decode_record_batch_parts(hdr, bad_body, schema, pool)
+        expect_raises(Arrow::Error, /out of bounds/) do
+          IPC.decode_record_batch_parts(hdr, bad_body, schema, pool)
         end
       end
     end

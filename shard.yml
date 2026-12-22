@@ -1,18 +1,20 @@
-name: querious-arrow-ipc
+name: arrow-ipc
 version: 0.1.0
 
 authors:
   - Stephen Belanger
 
 description: |
-  Pure-Crystal Apache Arrow IPC Stream & File (Feather v2) reader/writer with
-  spec-compliant Flatbuffers codec, projection/limit pushdown, and zero-leak
-  off-GC memory pool integration for Querious.
+  Pure-Crystal Apache Arrow IPC Stream and File (Feather v2) encoder/decoder
+  with built-in FlatBuffers codec (`Arrow::IPC`).
+
+dependencies:
+  arrow-array:
+    github: arrow-cr/arrow-array
+    branch: main
+  arrow-select:
+    github: arrow-cr/arrow-select
+    branch: main
 
 crystal: '>= 1.22.0'
 license: MIT
-
-dependencies:
-  querious-engine:
-    github: querious-cr/engine
-    branch: main

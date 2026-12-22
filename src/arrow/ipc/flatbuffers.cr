@@ -1,7 +1,7 @@
-require "querious-columnar"
+require "arrow-buffer"
 
-module Querious
-  module ArrowIpc
+module Arrow
+  module IPC
     # Pure-Crystal Flatbuffers binary builder & reader implementing the official
     # Flatbuffers wire specification (little-endian scalars, vtables with
     # deduplication, tables, vectors, strings, and aligned inline structs).
