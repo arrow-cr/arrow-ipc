@@ -381,7 +381,11 @@ module Arrow
           # Patch table's leading soffset_t: reader computes vtable_pos = table_pos - soffset
           soffset = vtable_offset.to_i32 - vtableloc.to_i32
           table_pos = @buf.size - vtableloc.to_i32
-          IO::ByteFormat::LittleEndian.encode(soffset, @buf[table_pos, 4])
+          {% unless flag?(:big_endian) %}
+            Intrinsics.memcpy((@buf.to_unsafe + table_pos).as(Void*), pointerof(soffset).as(Void*), 4_u64, false)
+          {% else %}
+            IO::ByteFormat::LittleEndian.encode(soffset, @buf[table_pos, 4])
+          {% end %}
 
           @nested = false
           vtableloc
@@ -494,19 +498,45 @@ module Arrow
           object_size : UInt16,
           entries : Array(UInt16),
         ) : UInt32?
+          buf_ptr = @buf.to_unsafe
+          buf_size = @buf.size
+          ent_ptr = entries.to_unsafe
+          ent_len = entries.size
           @vtables.each do |vt_off|
-            pos = @buf.size - vt_off.to_i32
-            next unless IO::ByteFormat::LittleEndian.decode(UInt16, @buf[pos, 2]) == vtable_size
-            next unless IO::ByteFormat::LittleEndian.decode(UInt16, @buf[pos + 2, 2]) == object_size
+            pos = buf_size - vt_off.to_i32
+            {% unless flag?(:big_endian) %}
+              vt_sz = 0_u16
+              obj_sz = 0_u16
+              Intrinsics.memcpy(pointerof(vt_sz).as(Void*), (buf_ptr + pos).as(Void*), 2_u64, false)
+              next unless vt_sz == vtable_size
+              Intrinsics.memcpy(pointerof(obj_sz).as(Void*), (buf_ptr + pos + 2).as(Void*), 2_u64, false)
+              next unless obj_sz == object_size
 
-            match = true
-            entries.each_with_index do |entry, i|
-              if IO::ByteFormat::LittleEndian.decode(UInt16, @buf[pos + 4 + i * 2, 2]) != entry
-                match = false
-                break
+              match = true
+              i = 0
+              while i < ent_len
+                val = 0_u16
+                Intrinsics.memcpy(pointerof(val).as(Void*), (buf_ptr + pos + 4 + i * 2).as(Void*), 2_u64, false)
+                if val != ent_ptr[i]
+                  match = false
+                  break
+                end
+                i += 1
               end
-            end
-            return vt_off if match
+              return vt_off if match
+            {% else %}
+              next unless IO::ByteFormat::LittleEndian.decode(UInt16, @buf[pos, 2]) == vtable_size
+              next unless IO::ByteFormat::LittleEndian.decode(UInt16, @buf[pos + 2, 2]) == object_size
+
+              match = true
+              entries.each_with_index do |entry, i|
+                if IO::ByteFormat::LittleEndian.decode(UInt16, @buf[pos + 4 + i * 2, 2]) != entry
+                  match = false
+                  break
+                end
+              end
+              return vt_off if match
+            {% end %}
           end
           nil
         end
@@ -703,42 +733,98 @@ module Arrow
 
         @[AlwaysInline]
         def read_u16(offset : Int32) : UInt16
-          IO::ByteFormat::LittleEndian.decode(UInt16, @bytes[offset, 2])
+          {% unless flag?(:big_endian) %}
+            raise IndexError.new if offset < 0 || offset + 2 > @bytes.size
+            v = 0_u16
+            Intrinsics.memcpy(pointerof(v).as(Void*), (@bytes.to_unsafe + offset).as(Void*), 2_u64, false)
+            v
+          {% else %}
+            IO::ByteFormat::LittleEndian.decode(UInt16, @bytes[offset, 2])
+          {% end %}
         end
 
         @[AlwaysInline]
         def read_i16(offset : Int32) : Int16
-          IO::ByteFormat::LittleEndian.decode(Int16, @bytes[offset, 2])
+          {% unless flag?(:big_endian) %}
+            raise IndexError.new if offset < 0 || offset + 2 > @bytes.size
+            v = 0_i16
+            Intrinsics.memcpy(pointerof(v).as(Void*), (@bytes.to_unsafe + offset).as(Void*), 2_u64, false)
+            v
+          {% else %}
+            IO::ByteFormat::LittleEndian.decode(Int16, @bytes[offset, 2])
+          {% end %}
         end
 
         @[AlwaysInline]
         def read_u32(offset : Int32) : UInt32
-          IO::ByteFormat::LittleEndian.decode(UInt32, @bytes[offset, 4])
+          {% unless flag?(:big_endian) %}
+            raise IndexError.new if offset < 0 || offset + 4 > @bytes.size
+            v = 0_u32
+            Intrinsics.memcpy(pointerof(v).as(Void*), (@bytes.to_unsafe + offset).as(Void*), 4_u64, false)
+            v
+          {% else %}
+            IO::ByteFormat::LittleEndian.decode(UInt32, @bytes[offset, 4])
+          {% end %}
         end
 
         @[AlwaysInline]
         def read_i32(offset : Int32) : Int32
-          IO::ByteFormat::LittleEndian.decode(Int32, @bytes[offset, 4])
+          {% unless flag?(:big_endian) %}
+            raise IndexError.new if offset < 0 || offset + 4 > @bytes.size
+            v = 0_i32
+            Intrinsics.memcpy(pointerof(v).as(Void*), (@bytes.to_unsafe + offset).as(Void*), 4_u64, false)
+            v
+          {% else %}
+            IO::ByteFormat::LittleEndian.decode(Int32, @bytes[offset, 4])
+          {% end %}
         end
 
         @[AlwaysInline]
         def read_u64(offset : Int32) : UInt64
-          IO::ByteFormat::LittleEndian.decode(UInt64, @bytes[offset, 8])
+          {% unless flag?(:big_endian) %}
+            raise IndexError.new if offset < 0 || offset + 8 > @bytes.size
+            v = 0_u64
+            Intrinsics.memcpy(pointerof(v).as(Void*), (@bytes.to_unsafe + offset).as(Void*), 8_u64, false)
+            v
+          {% else %}
+            IO::ByteFormat::LittleEndian.decode(UInt64, @bytes[offset, 8])
+          {% end %}
         end
 
         @[AlwaysInline]
         def read_i64(offset : Int32) : Int64
-          IO::ByteFormat::LittleEndian.decode(Int64, @bytes[offset, 8])
+          {% unless flag?(:big_endian) %}
+            raise IndexError.new if offset < 0 || offset + 8 > @bytes.size
+            v = 0_i64
+            Intrinsics.memcpy(pointerof(v).as(Void*), (@bytes.to_unsafe + offset).as(Void*), 8_u64, false)
+            v
+          {% else %}
+            IO::ByteFormat::LittleEndian.decode(Int64, @bytes[offset, 8])
+          {% end %}
         end
 
         @[AlwaysInline]
         def read_f32(offset : Int32) : Float32
-          IO::ByteFormat::LittleEndian.decode(Float32, @bytes[offset, 4])
+          {% unless flag?(:big_endian) %}
+            raise IndexError.new if offset < 0 || offset + 4 > @bytes.size
+            v = 0.0_f32
+            Intrinsics.memcpy(pointerof(v).as(Void*), (@bytes.to_unsafe + offset).as(Void*), 4_u64, false)
+            v
+          {% else %}
+            IO::ByteFormat::LittleEndian.decode(Float32, @bytes[offset, 4])
+          {% end %}
         end
 
         @[AlwaysInline]
         def read_f64(offset : Int32) : Float64
-          IO::ByteFormat::LittleEndian.decode(Float64, @bytes[offset, 8])
+          {% unless flag?(:big_endian) %}
+            raise IndexError.new if offset < 0 || offset + 8 > @bytes.size
+            v = 0.0_f64
+            Intrinsics.memcpy(pointerof(v).as(Void*), (@bytes.to_unsafe + offset).as(Void*), 8_u64, false)
+            v
+          {% else %}
+            IO::ByteFormat::LittleEndian.decode(Float64, @bytes[offset, 8])
+          {% end %}
         end
       end
     end

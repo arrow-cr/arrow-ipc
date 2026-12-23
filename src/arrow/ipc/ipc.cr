@@ -78,6 +78,14 @@ module Arrow
     MESSAGE_HEADER_DICTIONARY_BATCH = 2_u8
     MESSAGE_HEADER_RECORD_BATCH     = 3_u8
 
+    # Optional mixin for off-GC or growable byte buffers that expose a contiguous
+    # writable slice so `Arrow::IPC::WireCodec` can encode directly into them with
+    # zero intermediate copies.
+    module DirectWritableBuffer
+      abstract def writable_slice(min_bytes : Int32) : Bytes
+      abstract def advance(n : Int32) : Nil
+    end
+
     # Arrow `FieldNode` struct (16 bytes, align 8).
     struct FieldNode
       getter length : Int64
@@ -858,6 +866,1135 @@ module Arrow
         FlatBuffers::Table.root(fb_bytes)
       end
 
+      private enum SegmentKind : UInt8
+        RawBytes
+        Utf8Offsets
+        Utf8Data
+        ListOffsets
+      end
+
+      private struct BodySegment
+        getter kind : SegmentKind
+        getter raw : Bytes
+        getter view_col : (Arrow::Utf8ViewArray | Arrow::BinaryViewArray)?
+        getter list_offsets : Pointer(Int32)
+        getter list_len : Int32
+        getter list_base : Int32
+        getter byte_length : Int64
+
+        def self.raw(bytes : Bytes) : BodySegment
+          new(SegmentKind::RawBytes, bytes, nil, Pointer(Int32).null, 0, 0, bytes.size.to_i64)
+        end
+
+        def self.utf8_offsets(col : Arrow::Utf8ViewArray | Arrow::BinaryViewArray, byte_len : Int64) : BodySegment
+          new(SegmentKind::Utf8Offsets, Bytes.empty, col, Pointer(Int32).null, 0, 0, byte_len)
+        end
+
+        def self.utf8_data(col : Arrow::Utf8ViewArray | Arrow::BinaryViewArray, byte_len : Int64) : BodySegment
+          new(SegmentKind::Utf8Data, Bytes.empty, col, Pointer(Int32).null, 0, 0, byte_len)
+        end
+
+        def self.list_offsets(ptr : Pointer(Int32), len : Int32, base : Int32) : BodySegment
+          new(SegmentKind::ListOffsets, Bytes.empty, nil, ptr, len, base, (len.to_i64 + 1_i64) * 4_i64)
+        end
+
+        def initialize(
+          @kind : SegmentKind,
+          @raw : Bytes,
+          @view_col : (Arrow::Utf8ViewArray | Arrow::BinaryViewArray)?,
+          @list_offsets : Pointer(Int32),
+          @list_len : Int32,
+          @list_base : Int32,
+          @byte_length : Int64,
+        )
+        end
+      end
+
+      @[AlwaysInline]
+      protected def alloc_uninitialized_bytes(size : Int32) : Bytes
+        return Bytes.empty if size <= 0
+        Bytes.new(GC.malloc_atomic(size.to_u64).as(Pointer(UInt8)), size)
+      end
+
+      @[AlwaysInline]
+      private def zero_pad_ptr(dst : Pointer(UInt8), pad : Int32) : Nil
+        k = 0
+        while k < pad
+          dst[k] = 0_u8
+          k += 1
+        end
+      end
+
+      @[AlwaysInline]
+      private def copy_inline_exact(dst : Pointer(UInt8), src : Pointer(UInt8), slen : Int32) : Nil
+        if slen >= 8
+          Intrinsics.memcpy(dst.as(Void*), src.as(Void*), 8_u64, false)
+          Intrinsics.memcpy((dst + slen - 4).as(Void*), (src + slen - 4).as(Void*), 4_u64, false)
+        elsif slen >= 4
+          Intrinsics.memcpy(dst.as(Void*), src.as(Void*), 4_u64, false)
+          Intrinsics.memcpy((dst + slen - 4).as(Void*), (src + slen - 4).as(Void*), 4_u64, false)
+        elsif slen > 0
+          dst[0] = src[0]
+          dst[1] = src[1] if slen >= 2
+          dst[2] = src[2] if slen == 3
+        end
+      end
+
+      private def compute_utf8_total_bytes(col : Arrow::Utf8ViewArray | Arrow::BinaryViewArray) : Int64
+        len = col.length
+        null_cnt = col.null_count
+        return 0_i64 if len == 0 || null_cnt == len
+
+        views_ptr = col.views_ptr
+        if null_cnt == 0
+          s0 = 0_i64
+          s1 = 0_i64
+          s2 = 0_i64
+          s3 = 0_i64
+          i = 0
+          lim = len - 3
+          while i < lim
+            s0 &+= views_ptr[i].length.to_i64
+            s1 &+= views_ptr[i + 1].length.to_i64
+            s2 &+= views_ptr[i + 2].length.to_i64
+            s3 &+= views_ptr[i + 3].length.to_i64
+            i += 4
+          end
+          total = s0 &+ s1 &+ s2 &+ s3
+          while i < len
+            total &+= views_ptr[i].length.to_i64
+            i += 1
+          end
+          return total
+        end
+
+        validity = col.validity.not_nil!
+        val_ptr = validity.buffer.data_ptr
+        val_bit_off = validity.bit_offset
+        total = 0_i64
+
+        if val_bit_off == 0
+          words_ptr = val_ptr.as(Pointer(UInt64))
+          full_words = len >> 6
+          w = 0
+          while w < full_words
+            word = words_ptr[w]
+            base = w << 6
+            if word == UInt64::MAX
+              k = 0
+              while k < 64
+                total &+= views_ptr[base + k].length.to_i64
+                k += 1
+              end
+            elsif word != 0_u64
+              k = 0
+              while k < 64
+                vlen = views_ptr[base + k].length.to_i64
+                total &+= ((word & 1_u64) != 0_u64 ? vlen : 0_i64)
+                word >>= 1
+                k += 1
+              end
+            end
+            w += 1
+          end
+          i = full_words << 6
+          while i < len
+            if ((val_ptr[i >> 3] >> (i & 7)) & 1_u8) != 0_u8
+              total &+= views_ptr[i].length.to_i64
+            end
+            i += 1
+          end
+        else
+          i = 0
+          while i < len
+            bit_idx = val_bit_off + i
+            if ((val_ptr[bit_idx >> 3] >> (bit_idx & 7)) & 1_u8) != 0_u8
+              total &+= views_ptr[i].length.to_i64
+            end
+            i += 1
+          end
+        end
+
+        total
+      end
+
+      private def write_utf8_offsets_to_ptr(
+        col : Arrow::Utf8ViewArray | Arrow::BinaryViewArray,
+        dst : Pointer(UInt8),
+      ) : Nil
+        len = col.length
+        null_cnt = col.null_count
+        if len == 0 || null_cnt == len
+          Intrinsics.memset(dst.as(Void*), 0_u8, (len.to_u64 + 1_u64) * 4_u64, false)
+          return
+        end
+
+        views_ptr = col.views_ptr
+        total = 0_i32
+
+        {% unless flag?(:big_endian) %}
+          out_ptr = dst.as(Pointer(Int32))
+          out_ptr[0] = 0_i32
+          if null_cnt == 0
+            i = 0
+            while i < len
+              total &+= views_ptr[i].length
+              out_ptr[i + 1] = total
+              i += 1
+            end
+          else
+            validity = col.validity.not_nil!
+            val_ptr = validity.buffer.data_ptr
+            val_bit_off = validity.bit_offset
+            if val_bit_off == 0
+              words_ptr = val_ptr.as(Pointer(UInt64))
+              full_words = len >> 6
+              w = 0
+              while w < full_words
+                word = words_ptr[w]
+                base = w << 6
+                if word == UInt64::MAX
+                  k = 0
+                  while k < 64
+                    total &+= views_ptr[base + k].length
+                    out_ptr[base + k + 1] = total
+                    k += 1
+                  end
+                elsif word == 0_u64
+                  k = 0
+                  while k < 64
+                    out_ptr[base + k + 1] = total
+                    k += 1
+                  end
+                else
+                  k = 0
+                  while k < 64
+                    vlen = views_ptr[base + k].length
+                    total &+= ((word & 1_u64) != 0_u64 ? vlen : 0)
+                    out_ptr[base + k + 1] = total
+                    word >>= 1
+                    k += 1
+                  end
+                end
+                w += 1
+              end
+              i = full_words << 6
+              while i < len
+                if ((val_ptr[i >> 3] >> (i & 7)) & 1_u8) != 0_u8
+                  total &+= views_ptr[i].length
+                end
+                out_ptr[i + 1] = total
+                i += 1
+              end
+            else
+              i = 0
+              while i < len
+                bit_idx = val_bit_off + i
+                if ((val_ptr[bit_idx >> 3] >> (bit_idx & 7)) & 1_u8) != 0_u8
+                  total &+= views_ptr[i].length
+                end
+                out_ptr[i + 1] = total
+                i += 1
+              end
+            end
+          end
+        {% else %}
+          out_slice = Bytes.new(dst, (len + 1) * 4)
+          IO::ByteFormat::LittleEndian.encode(0_i32, out_slice[0, 4])
+          if null_cnt == 0
+            i = 0
+            while i < len
+              total &+= views_ptr[i].length
+              IO::ByteFormat::LittleEndian.encode(total, out_slice[(i + 1) * 4, 4])
+              i += 1
+            end
+          else
+            validity = col.validity.not_nil!
+            val_ptr = validity.buffer.data_ptr
+            val_bit_off = validity.bit_offset
+            i = 0
+            while i < len
+              bit_idx = val_bit_off + i
+              if ((val_ptr[bit_idx >> 3] >> (bit_idx & 7)) & 1_u8) != 0_u8
+                total &+= views_ptr[i].length
+              end
+              IO::ByteFormat::LittleEndian.encode(total, out_slice[(i + 1) * 4, 4])
+              i += 1
+            end
+          end
+        {% end %}
+      end
+
+      private def write_utf8_data_to_ptr(
+        col : Arrow::Utf8ViewArray | Arrow::BinaryViewArray,
+        dst_base : Pointer(UInt8),
+        total_data : Int64,
+      ) : Nil
+        return if total_data <= 0_i64
+        len = col.length
+        null_cnt = col.null_count
+        views_ptr = col.views_ptr
+        data_bufs = col.data_buffers
+        pos = 0_i64
+        safe_limit = total_data - 12_i64
+
+        if null_cnt == 0
+          if data_bufs.empty?
+            i = 0
+            while i < len
+              v_ptr = views_ptr + i
+              slen = v_ptr.value.length
+              if slen > 0
+                src = v_ptr.as(Pointer(UInt8)) + 4
+                dst = dst_base + pos
+                if pos <= safe_limit
+                  Intrinsics.memcpy(dst.as(Void*), src.as(Void*), 8_u64, false)
+                  Intrinsics.memcpy((dst + 8).as(Void*), (src + 8).as(Void*), 4_u64, false)
+                else
+                  copy_inline_exact(dst, src, slen)
+                end
+                pos += slen
+              end
+              i += 1
+            end
+          elsif data_bufs.size == 1
+            single_src = data_bufs.to_unsafe[0].data_ptr
+            i = 0
+            while i < len
+              v_ptr = views_ptr + i
+              slen = v_ptr.value.length
+              if slen <= Arrow::StringView::INLINE_MAX_LEN
+                if slen > 0
+                  src = v_ptr.as(Pointer(UInt8)) + 4
+                  dst = dst_base + pos
+                  if pos <= safe_limit
+                    Intrinsics.memcpy(dst.as(Void*), src.as(Void*), 8_u64, false)
+                    Intrinsics.memcpy((dst + 8).as(Void*), (src + 8).as(Void*), 4_u64, false)
+                  else
+                    copy_inline_exact(dst, src, slen)
+                  end
+                  pos += slen
+                end
+              else
+                src = single_src + v_ptr.value.buffer_offset
+                copy_outline_bytes(dst_base + pos, src, slen)
+                pos += slen
+              end
+              i += 1
+            end
+          else
+            n_bufs = data_bufs.size
+            db_raw = data_bufs.to_unsafe
+            stack_ptrs = uninitialized Pointer(UInt8)[256]
+            heap_ptrs : Array(Pointer(UInt8))? = nil
+            ptrs = if n_bufs <= 256
+                     bi = 0
+                     while bi < n_bufs
+                       stack_ptrs[bi] = db_raw[bi].data_ptr
+                       bi += 1
+                     end
+                     stack_ptrs.to_unsafe
+                   else
+                     arr = Array(Pointer(UInt8)).new(n_bufs) { |bi| db_raw[bi].data_ptr }
+                     heap_ptrs = arr
+                     arr.to_unsafe
+                   end
+
+            i = 0
+            while i < len
+              v_ptr = views_ptr + i
+              slen = v_ptr.value.length
+              if slen <= Arrow::StringView::INLINE_MAX_LEN
+                if slen > 0
+                  src = v_ptr.as(Pointer(UInt8)) + 4
+                  dst = dst_base + pos
+                  if pos <= safe_limit
+                    Intrinsics.memcpy(dst.as(Void*), src.as(Void*), 8_u64, false)
+                    Intrinsics.memcpy((dst + 8).as(Void*), (src + 8).as(Void*), 4_u64, false)
+                  else
+                    copy_inline_exact(dst, src, slen)
+                  end
+                  pos += slen
+                end
+              else
+                src = ptrs[v_ptr.value.buffer_index] + v_ptr.value.buffer_offset
+                copy_outline_bytes(dst_base + pos, src, slen)
+                pos += slen
+              end
+              i += 1
+            end
+            _ = heap_ptrs
+          end
+          return
+        end
+
+        # Nullable path (0 < null_cnt < len)
+        validity = col.validity.not_nil!
+        val_ptr = validity.buffer.data_ptr
+        val_bit_off = validity.bit_offset
+
+        n_bufs = data_bufs.size
+        db_raw = data_bufs.to_unsafe
+        null_stack_ptrs = uninitialized Pointer(UInt8)[256]
+        null_heap_ptrs : Array(Pointer(UInt8))? = nil
+        ptrs = if n_bufs == 0
+                 Pointer(Pointer(UInt8)).null
+               elsif n_bufs <= 256
+                 bi = 0
+                 while bi < n_bufs
+                   null_stack_ptrs[bi] = db_raw[bi].data_ptr
+                   bi += 1
+                 end
+                 null_stack_ptrs.to_unsafe
+               else
+                 arr = Array(Pointer(UInt8)).new(n_bufs) { |bi| db_raw[bi].data_ptr }
+                 null_heap_ptrs = arr
+                 arr.to_unsafe
+               end
+
+        if val_bit_off == 0
+          words_ptr = val_ptr.as(Pointer(UInt64))
+          full_words = len >> 6
+          w = 0
+          while w < full_words
+            word = words_ptr[w]
+            if word != 0_u64
+              base = w << 6
+              while word != 0_u64
+                tz = word.trailing_zeros_count.to_i32
+                word &= word - 1_u64
+                v_ptr = views_ptr + base + tz
+                slen = v_ptr.value.length
+                if slen <= Arrow::StringView::INLINE_MAX_LEN
+                  if slen > 0
+                    src = v_ptr.as(Pointer(UInt8)) + 4
+                    dst = dst_base + pos
+                    if pos <= safe_limit
+                      Intrinsics.memcpy(dst.as(Void*), src.as(Void*), 8_u64, false)
+                      Intrinsics.memcpy((dst + 8).as(Void*), (src + 8).as(Void*), 4_u64, false)
+                    else
+                      copy_inline_exact(dst, src, slen)
+                    end
+                    pos += slen
+                  end
+                else
+                  src = ptrs[v_ptr.value.buffer_index] + v_ptr.value.buffer_offset
+                  copy_outline_bytes(dst_base + pos, src, slen)
+                  pos += slen
+                end
+              end
+            end
+            w += 1
+          end
+          i = full_words << 6
+          while i < len
+            if ((val_ptr[i >> 3] >> (i & 7)) & 1_u8) != 0_u8
+              v_ptr = views_ptr + i
+              slen = v_ptr.value.length
+              if slen <= Arrow::StringView::INLINE_MAX_LEN
+                if slen > 0
+                  src = v_ptr.as(Pointer(UInt8)) + 4
+                  dst = dst_base + pos
+                  if pos <= safe_limit
+                    Intrinsics.memcpy(dst.as(Void*), src.as(Void*), 8_u64, false)
+                    Intrinsics.memcpy((dst + 8).as(Void*), (src + 8).as(Void*), 4_u64, false)
+                  else
+                    copy_inline_exact(dst, src, slen)
+                  end
+                  pos += slen
+                end
+              else
+                src = ptrs[v_ptr.value.buffer_index] + v_ptr.value.buffer_offset
+                copy_outline_bytes(dst_base + pos, src, slen)
+                pos += slen
+              end
+            end
+            i += 1
+          end
+        else
+          i = 0
+          while i < len
+            bit_idx = val_bit_off + i
+            if ((val_ptr[bit_idx >> 3] >> (bit_idx & 7)) & 1_u8) != 0_u8
+              v_ptr = views_ptr + i
+              slen = v_ptr.value.length
+              if slen <= Arrow::StringView::INLINE_MAX_LEN
+                if slen > 0
+                  src = v_ptr.as(Pointer(UInt8)) + 4
+                  dst = dst_base + pos
+                  if pos <= safe_limit
+                    Intrinsics.memcpy(dst.as(Void*), src.as(Void*), 8_u64, false)
+                    Intrinsics.memcpy((dst + 8).as(Void*), (src + 8).as(Void*), 4_u64, false)
+                  else
+                    copy_inline_exact(dst, src, slen)
+                  end
+                  pos += slen
+                end
+              else
+                src = ptrs[v_ptr.value.buffer_index] + v_ptr.value.buffer_offset
+                copy_outline_bytes(dst_base + pos, src, slen)
+                pos += slen
+              end
+            end
+            i += 1
+          end
+        end
+        _ = null_heap_ptrs
+      end
+
+      private def write_utf8_offsets_to_io(
+        col : Arrow::Utf8ViewArray | Arrow::BinaryViewArray,
+        io : IO,
+      ) : Nil
+        len = col.length
+        null_cnt = col.null_count
+        staging = uninitialized Int32[8192]
+        staging_bytes = Bytes.new(staging.to_unsafe.as(Pointer(UInt8)), 8192 * 4)
+
+        if len == 0 || null_cnt == len
+          Intrinsics.memset(staging.to_unsafe.as(Void*), 0_u8, (8192 * 4).to_u64, false)
+          rem = (len + 1) * 4
+          while rem > 0
+            chunk = rem < 32_768 ? rem : 32_768
+            io.write(staging_bytes[0, chunk])
+            rem -= chunk
+          end
+          return
+        end
+
+        views_ptr = col.views_ptr
+        total = 0_i32
+        out_idx = 0
+        {% unless flag?(:big_endian) %}
+          staging[0] = 0_i32
+          out_idx = 1
+
+          if null_cnt == 0
+            i = 0
+            while i < len
+              total &+= views_ptr[i].length
+              staging[out_idx] = total
+              out_idx += 1
+              if out_idx == 8192
+                io.write(staging_bytes)
+                out_idx = 0
+              end
+              i += 1
+            end
+          else
+            validity = col.validity.not_nil!
+            val_ptr = validity.buffer.data_ptr
+            val_bit_off = validity.bit_offset
+            i = 0
+            while i < len
+              bit_idx = val_bit_off + i
+              if ((val_ptr[bit_idx >> 3] >> (bit_idx & 7)) & 1_u8) != 0_u8
+                total &+= views_ptr[i].length
+              end
+              staging[out_idx] = total
+              out_idx += 1
+              if out_idx == 8192
+                io.write(staging_bytes)
+                out_idx = 0
+              end
+              i += 1
+            end
+          end
+          io.write(staging_bytes[0, out_idx * 4]) if out_idx > 0
+        {% else %}
+          IO::ByteFormat::LittleEndian.encode(0_i32, staging_bytes[0, 4])
+          out_idx = 1
+          validity = col.validity
+          val_ptr = validity ? validity.buffer.data_ptr : Pointer(UInt8).null
+          val_bit_off = validity ? validity.bit_offset : 0
+          i = 0
+          while i < len
+            if null_cnt == 0 || ((val_ptr[(val_bit_off + i) >> 3] >> ((val_bit_off + i) & 7)) & 1_u8) != 0_u8
+              total &+= views_ptr[i].length
+            end
+            IO::ByteFormat::LittleEndian.encode(total, staging_bytes[out_idx * 4, 4])
+            out_idx += 1
+            if out_idx == 8192
+              io.write(staging_bytes)
+              out_idx = 0
+            end
+            i += 1
+          end
+          io.write(staging_bytes[0, out_idx * 4]) if out_idx > 0
+        {% end %}
+      end
+
+      private def write_utf8_data_to_io(
+        col : Arrow::Utf8ViewArray | Arrow::BinaryViewArray,
+        io : IO,
+        total_data : Int64,
+      ) : Nil
+        return if total_data <= 0_i64
+        len = col.length
+        null_cnt = col.null_count
+        views_ptr = col.views_ptr
+        data_bufs = col.data_buffers
+
+        # 32 KiB L1-resident staging buffer with 16-byte slack for fast 8+4 inline stores
+        staging = uninitialized UInt8[32_784]
+        st_ptr = staging.to_unsafe
+        st_cap = 32_768
+        st_pos = 0
+
+        n_bufs = data_bufs.size
+        db_raw = data_bufs.to_unsafe
+        null_stack_ptrs = uninitialized Pointer(UInt8)[256]
+        null_heap_ptrs : Array(Pointer(UInt8))? = nil
+        ptrs = if n_bufs == 0
+                 Pointer(Pointer(UInt8)).null
+               elsif n_bufs <= 256
+                 bi = 0
+                 while bi < n_bufs
+                   null_stack_ptrs[bi] = db_raw[bi].data_ptr
+                   bi += 1
+                 end
+                 null_stack_ptrs.to_unsafe
+               else
+                 arr = Array(Pointer(UInt8)).new(n_bufs) { |bi| db_raw[bi].data_ptr }
+                 null_heap_ptrs = arr
+                 arr.to_unsafe
+               end
+
+        if null_cnt == 0
+          i = 0
+          while i < len
+            v_ptr = views_ptr + i
+            slen = v_ptr.value.length
+            if slen <= Arrow::StringView::INLINE_MAX_LEN
+              if slen > 0
+                if st_pos + 12 > st_cap
+                  io.write(Bytes.new(st_ptr, st_pos))
+                  st_pos = 0
+                end
+                src = v_ptr.as(Pointer(UInt8)) + 4
+                dst = st_ptr + st_pos
+                Intrinsics.memcpy(dst.as(Void*), src.as(Void*), 8_u64, false)
+                Intrinsics.memcpy((dst + 8).as(Void*), (src + 8).as(Void*), 4_u64, false)
+                st_pos += slen
+              end
+            else
+              src = ptrs[v_ptr.value.buffer_index] + v_ptr.value.buffer_offset
+              if slen > st_cap
+                if st_pos > 0
+                  io.write(Bytes.new(st_ptr, st_pos))
+                  st_pos = 0
+                end
+                io.write(Bytes.new(src, slen))
+              else
+                if st_pos + slen > st_cap
+                  io.write(Bytes.new(st_ptr, st_pos))
+                  st_pos = 0
+                end
+                copy_outline_bytes(st_ptr + st_pos, src, slen)
+                st_pos += slen
+              end
+            end
+            i += 1
+          end
+        else
+          validity = col.validity.not_nil!
+          val_ptr = validity.buffer.data_ptr
+          val_bit_off = validity.bit_offset
+          i = 0
+          while i < len
+            bit_idx = val_bit_off + i
+            if ((val_ptr[bit_idx >> 3] >> (bit_idx & 7)) & 1_u8) != 0_u8
+              v_ptr = views_ptr + i
+              slen = v_ptr.value.length
+              if slen <= Arrow::StringView::INLINE_MAX_LEN
+                if slen > 0
+                  if st_pos + 12 > st_cap
+                    io.write(Bytes.new(st_ptr, st_pos))
+                    st_pos = 0
+                  end
+                  src = v_ptr.as(Pointer(UInt8)) + 4
+                  dst = st_ptr + st_pos
+                  Intrinsics.memcpy(dst.as(Void*), src.as(Void*), 8_u64, false)
+                  Intrinsics.memcpy((dst + 8).as(Void*), (src + 8).as(Void*), 4_u64, false)
+                  st_pos += slen
+                end
+              else
+                src = ptrs[v_ptr.value.buffer_index] + v_ptr.value.buffer_offset
+                if slen > st_cap
+                  if st_pos > 0
+                    io.write(Bytes.new(st_ptr, st_pos))
+                    st_pos = 0
+                  end
+                  io.write(Bytes.new(src, slen))
+                else
+                  if st_pos + slen > st_cap
+                    io.write(Bytes.new(st_ptr, st_pos))
+                    st_pos = 0
+                  end
+                  copy_outline_bytes(st_ptr + st_pos, src, slen)
+                  st_pos += slen
+                end
+              end
+            end
+            i += 1
+          end
+        end
+
+        io.write(Bytes.new(st_ptr, st_pos)) if st_pos > 0
+        _ = null_heap_ptrs
+      end
+
+      private def write_list_offsets_to_ptr(
+        src_offsets : Pointer(Int32),
+        list_len : Int32,
+        base : Int32,
+        dst : Pointer(UInt8),
+      ) : Nil
+        n_off = list_len + 1
+        {% unless flag?(:big_endian) %}
+          out_ptr = dst.as(Pointer(Int32))
+          i = 0
+          while i < n_off
+            out_ptr[i] = src_offsets[i] - base
+            i += 1
+          end
+        {% else %}
+          out_slice = Bytes.new(dst, n_off * 4)
+          i = 0
+          while i < n_off
+            IO::ByteFormat::LittleEndian.encode(src_offsets[i] - base, out_slice[i * 4, 4])
+            i += 1
+          end
+        {% end %}
+      end
+
+      private def write_list_offsets_to_io(
+        src_offsets : Pointer(Int32),
+        list_len : Int32,
+        base : Int32,
+        io : IO,
+      ) : Nil
+        staging = uninitialized Int32[8192]
+        staging_bytes = Bytes.new(staging.to_unsafe.as(Pointer(UInt8)), 8192 * 4)
+        n_off = list_len + 1
+        out_idx = 0
+        i = 0
+        while i < n_off
+          {% unless flag?(:big_endian) %}
+            staging[out_idx] = src_offsets[i] - base
+          {% else %}
+            IO::ByteFormat::LittleEndian.encode(src_offsets[i] - base, staging_bytes[out_idx * 4, 4])
+          {% end %}
+          out_idx += 1
+          if out_idx == 8192
+            io.write(staging_bytes)
+            out_idx = 0
+          end
+          i += 1
+        end
+        io.write(staging_bytes[0, out_idx * 4]) if out_idx > 0
+      end
+
+      private def write_utf8_fused_to_ptr(
+        col : Arrow::Utf8ViewArray | Arrow::BinaryViewArray,
+        offsets_dst : Pointer(UInt8),
+        data_dst : Pointer(UInt8),
+        total_data : Int64,
+      ) : Nil
+        {% if flag?(:big_endian) %}
+          write_utf8_offsets_to_ptr(col, offsets_dst)
+          write_utf8_data_to_ptr(col, data_dst, total_data)
+          return
+        {% else %}
+          len = col.length
+          null_cnt = col.null_count
+          out_ptr = offsets_dst.as(Pointer(Int32))
+          out_ptr[0] = 0_i32
+          views_ptr = col.views_ptr
+          data_bufs = col.data_buffers
+          pos = 0_i64
+          safe_limit = total_data - 12_i64
+
+          if null_cnt == 0
+            if data_bufs.empty?
+              i = 0
+              while i < len
+                v_ptr = views_ptr + i
+                slen = v_ptr.value.length
+                if slen > 0
+                  src = v_ptr.as(Pointer(UInt8)) + 4
+                  dst = data_dst + pos
+                  if pos <= safe_limit
+                    Intrinsics.memcpy(dst.as(Void*), src.as(Void*), 8_u64, false)
+                    Intrinsics.memcpy((dst + 8).as(Void*), (src + 8).as(Void*), 4_u64, false)
+                  else
+                    copy_inline_exact(dst, src, slen)
+                  end
+                  pos &+= slen
+                end
+                out_ptr[i + 1] = pos.to_i32!
+                i += 1
+              end
+            elsif data_bufs.size == 1
+              single_src = data_bufs.to_unsafe[0].data_ptr
+              i = 0
+              while i < len
+                v_ptr = views_ptr + i
+                slen = v_ptr.value.length
+                if slen <= Arrow::StringView::INLINE_MAX_LEN
+                  if slen > 0
+                    src = v_ptr.as(Pointer(UInt8)) + 4
+                    dst = data_dst + pos
+                    if pos <= safe_limit
+                      Intrinsics.memcpy(dst.as(Void*), src.as(Void*), 8_u64, false)
+                      Intrinsics.memcpy((dst + 8).as(Void*), (src + 8).as(Void*), 4_u64, false)
+                    else
+                      copy_inline_exact(dst, src, slen)
+                    end
+                    pos &+= slen
+                  end
+                else
+                  src = single_src + v_ptr.value.buffer_offset
+                  copy_outline_bytes(data_dst + pos, src, slen)
+                  pos &+= slen
+                end
+                out_ptr[i + 1] = pos.to_i32!
+                i += 1
+              end
+            else
+              n_bufs = data_bufs.size
+              db_raw = data_bufs.to_unsafe
+              f_stack_ptrs = uninitialized Pointer(UInt8)[256]
+              f_heap_ptrs : Array(Pointer(UInt8))? = nil
+              ptrs = if n_bufs <= 256
+                       bi = 0
+                       while bi < n_bufs
+                         f_stack_ptrs[bi] = db_raw[bi].data_ptr
+                         bi += 1
+                       end
+                       f_stack_ptrs.to_unsafe
+                     else
+                       arr = Array(Pointer(UInt8)).new(n_bufs) { |bi| db_raw[bi].data_ptr }
+                       f_heap_ptrs = arr
+                       arr.to_unsafe
+                     end
+
+              i = 0
+              while i < len
+                v_ptr = views_ptr + i
+                slen = v_ptr.value.length
+                if slen <= Arrow::StringView::INLINE_MAX_LEN
+                  if slen > 0
+                    src = v_ptr.as(Pointer(UInt8)) + 4
+                    dst = data_dst + pos
+                    if pos <= safe_limit
+                      Intrinsics.memcpy(dst.as(Void*), src.as(Void*), 8_u64, false)
+                      Intrinsics.memcpy((dst + 8).as(Void*), (src + 8).as(Void*), 4_u64, false)
+                    else
+                      copy_inline_exact(dst, src, slen)
+                    end
+                    pos &+= slen
+                  end
+                else
+                  src = ptrs[v_ptr.value.buffer_index] + v_ptr.value.buffer_offset
+                  copy_outline_bytes(data_dst + pos, src, slen)
+                  pos &+= slen
+                end
+                out_ptr[i + 1] = pos.to_i32!
+                i += 1
+              end
+              _ = f_heap_ptrs
+            end
+            return
+          end
+
+          # Nullable fused path (0 < null_cnt < len)
+          validity = col.validity.not_nil!
+          val_ptr = validity.buffer.data_ptr
+          val_bit_off = validity.bit_offset
+
+          n_bufs = data_bufs.size
+          db_raw = data_bufs.to_unsafe
+          fn_stack_ptrs = uninitialized Pointer(UInt8)[256]
+          fn_heap_ptrs : Array(Pointer(UInt8))? = nil
+          ptrs = if n_bufs == 0
+                   Pointer(Pointer(UInt8)).null
+                 elsif n_bufs <= 256
+                   bi = 0
+                   while bi < n_bufs
+                     fn_stack_ptrs[bi] = db_raw[bi].data_ptr
+                     bi += 1
+                   end
+                   fn_stack_ptrs.to_unsafe
+                 else
+                   arr = Array(Pointer(UInt8)).new(n_bufs) { |bi| db_raw[bi].data_ptr }
+                   fn_heap_ptrs = arr
+                   arr.to_unsafe
+                 end
+
+          if val_bit_off == 0
+            words_ptr = val_ptr.as(Pointer(UInt64))
+            full_words = len >> 6
+            w = 0
+            while w < full_words
+              word = words_ptr[w]
+              base = w << 6
+              if word == UInt64::MAX
+                k = 0
+                while k < 64
+                  idx = base + k
+                  v_ptr = views_ptr + idx
+                  slen = v_ptr.value.length
+                  if slen <= Arrow::StringView::INLINE_MAX_LEN
+                    if slen > 0
+                      src = v_ptr.as(Pointer(UInt8)) + 4
+                      dst = data_dst + pos
+                      if pos <= safe_limit
+                        Intrinsics.memcpy(dst.as(Void*), src.as(Void*), 8_u64, false)
+                        Intrinsics.memcpy((dst + 8).as(Void*), (src + 8).as(Void*), 4_u64, false)
+                      else
+                        copy_inline_exact(dst, src, slen)
+                      end
+                      pos &+= slen
+                    end
+                  else
+                    src = ptrs[v_ptr.value.buffer_index] + v_ptr.value.buffer_offset
+                    copy_outline_bytes(data_dst + pos, src, slen)
+                    pos &+= slen
+                  end
+                  out_ptr[idx + 1] = pos.to_i32!
+                  k += 1
+                end
+              elsif word == 0_u64
+                cur_pos = pos.to_i32!
+                k = 0
+                while k < 64
+                  out_ptr[base + k + 1] = cur_pos
+                  k += 1
+                end
+              else
+                k = 0
+                while k < 64
+                  idx = base + k
+                  if (word & 1_u64) != 0_u64
+                    v_ptr = views_ptr + idx
+                    slen = v_ptr.value.length
+                    if slen <= Arrow::StringView::INLINE_MAX_LEN
+                      if slen > 0
+                        src = v_ptr.as(Pointer(UInt8)) + 4
+                        dst = data_dst + pos
+                        if pos <= safe_limit
+                          Intrinsics.memcpy(dst.as(Void*), src.as(Void*), 8_u64, false)
+                          Intrinsics.memcpy((dst + 8).as(Void*), (src + 8).as(Void*), 4_u64, false)
+                        else
+                          copy_inline_exact(dst, src, slen)
+                        end
+                        pos &+= slen
+                      end
+                    else
+                      src = ptrs[v_ptr.value.buffer_index] + v_ptr.value.buffer_offset
+                      copy_outline_bytes(data_dst + pos, src, slen)
+                      pos &+= slen
+                    end
+                  end
+                  out_ptr[idx + 1] = pos.to_i32!
+                  word >>= 1
+                  k += 1
+                end
+              end
+              w += 1
+            end
+            i = full_words << 6
+            while i < len
+              if ((val_ptr[i >> 3] >> (i & 7)) & 1_u8) != 0_u8
+                v_ptr = views_ptr + i
+                slen = v_ptr.value.length
+                if slen <= Arrow::StringView::INLINE_MAX_LEN
+                  if slen > 0
+                    src = v_ptr.as(Pointer(UInt8)) + 4
+                    dst = data_dst + pos
+                    if pos <= safe_limit
+                      Intrinsics.memcpy(dst.as(Void*), src.as(Void*), 8_u64, false)
+                      Intrinsics.memcpy((dst + 8).as(Void*), (src + 8).as(Void*), 4_u64, false)
+                    else
+                      copy_inline_exact(dst, src, slen)
+                    end
+                    pos &+= slen
+                  end
+                else
+                  src = ptrs[v_ptr.value.buffer_index] + v_ptr.value.buffer_offset
+                  copy_outline_bytes(data_dst + pos, src, slen)
+                  pos &+= slen
+                end
+              end
+              out_ptr[i + 1] = pos.to_i32!
+              i += 1
+            end
+          else
+            i = 0
+            while i < len
+              bit_idx = val_bit_off + i
+              if ((val_ptr[bit_idx >> 3] >> (bit_idx & 7)) & 1_u8) != 0_u8
+                v_ptr = views_ptr + i
+                slen = v_ptr.value.length
+                if slen <= Arrow::StringView::INLINE_MAX_LEN
+                  if slen > 0
+                    src = v_ptr.as(Pointer(UInt8)) + 4
+                    dst = data_dst + pos
+                    if pos <= safe_limit
+                      Intrinsics.memcpy(dst.as(Void*), src.as(Void*), 8_u64, false)
+                      Intrinsics.memcpy((dst + 8).as(Void*), (src + 8).as(Void*), 4_u64, false)
+                    else
+                      copy_inline_exact(dst, src, slen)
+                    end
+                    pos &+= slen
+                  end
+                else
+                  src = ptrs[v_ptr.value.buffer_index] + v_ptr.value.buffer_offset
+                  copy_outline_bytes(data_dst + pos, src, slen)
+                  pos &+= slen
+                end
+              end
+              out_ptr[i + 1] = pos.to_i32!
+              i += 1
+            end
+          end
+          _ = fn_heap_ptrs
+        {% end %}
+      end
+
+      protected def write_segments_to_ptr(dst_ptr : Pointer(UInt8), segments : Array(BodySegment)) : Int64
+        pos = 0_i64
+        idx = 0
+        n = segments.size
+        while idx < n
+          seg = segments[idx]
+          sz = seg.byte_length
+          if sz == 0_i64
+            idx += 1
+            next
+          end
+          if seg.kind.utf8_offsets? && idx + 1 < n
+            next_seg = segments[idx + 1]
+            if next_seg.kind.utf8_data? && next_seg.byte_length > 0_i64
+              if (vc = seg.view_col).is_a?(Arrow::Utf8ViewArray | Arrow::BinaryViewArray)
+                off_rem = (sz & 7_i64).to_i32
+                off_pad = off_rem == 0 ? 0 : 8 - off_rem
+                data_off = pos + sz + off_pad.to_i64
+                write_utf8_fused_to_ptr(vc, dst_ptr + pos, dst_ptr + data_off, next_seg.byte_length)
+                zero_pad_ptr(dst_ptr + pos + sz, off_pad) if off_pad > 0
+                dsz = next_seg.byte_length
+                drem = (dsz & 7_i64).to_i32
+                if drem != 0
+                  dpad = 8 - drem
+                  zero_pad_ptr(dst_ptr + data_off + dsz, dpad)
+                  pos = data_off + dsz + dpad.to_i64
+                else
+                  pos = data_off + dsz
+                end
+                idx += 2
+                next
+              end
+            end
+          end
+          case seg.kind
+          when .raw_bytes?
+            Intrinsics.memcpy((dst_ptr + pos).as(Void*), seg.raw.to_unsafe.as(Void*), sz.to_u64, false)
+          when .utf8_offsets?
+            if (vc = seg.view_col).is_a?(Arrow::Utf8ViewArray | Arrow::BinaryViewArray)
+              write_utf8_offsets_to_ptr(vc, dst_ptr + pos)
+            end
+          when .utf8_data?
+            if (vc = seg.view_col).is_a?(Arrow::Utf8ViewArray | Arrow::BinaryViewArray)
+              write_utf8_data_to_ptr(vc, dst_ptr + pos, sz)
+            end
+          when .list_offsets?
+            write_list_offsets_to_ptr(seg.list_offsets, seg.list_len, seg.list_base, dst_ptr + pos)
+          end
+          rem = (sz & 7_i64).to_i32
+          if rem != 0
+            pad = 8 - rem
+            zero_pad_ptr(dst_ptr + pos + sz, pad)
+            pos += sz + pad.to_i64
+          else
+            pos += sz
+          end
+          idx += 1
+        end
+        pos
+      end
+
+      private def write_encapsulated_segments(
+        io : IO,
+        fb_bytes : Bytes,
+        segments : Array(BodySegment),
+        body_length : Int64,
+      ) : {Int32, Int64}
+        padded_fb_len = IPC.align8(fb_bytes.size.to_i64).to_i32
+        fb_pad = padded_fb_len - fb_bytes.size
+        meta_total = 8 + padded_fb_len
+
+        if io.is_a?(DirectWritableBuffer)
+          total_i64 = meta_total.to_i64 + body_length
+          if total_i64 <= Int32::MAX.to_i64
+            total = total_i64.to_i32
+            dst_slice = io.writable_slice(total)
+            dst_ptr = dst_slice.to_unsafe
+            IO::ByteFormat::LittleEndian.encode(CONTINUATION_MARKER, dst_slice[0, 4])
+            IO::ByteFormat::LittleEndian.encode(padded_fb_len, dst_slice[4, 4])
+            Intrinsics.memcpy((dst_ptr + 8).as(Void*), fb_bytes.to_unsafe.as(Void*), fb_bytes.size.to_u64, false) if fb_bytes.size > 0
+            zero_pad_ptr(dst_ptr + 8 + fb_bytes.size, fb_pad) if fb_pad > 0
+            written_body = write_segments_to_ptr(dst_ptr + meta_total, segments)
+            if written_body != body_length
+              raise Error.new("Arrow IPC body length mismatch: wrote #{written_body}, expected #{body_length}")
+            end
+            io.advance(total)
+            return {meta_total, body_length}
+          end
+        end
+
+        header = uninitialized UInt8[8]
+        IO::ByteFormat::LittleEndian.encode(CONTINUATION_MARKER, header.to_slice[0, 4])
+        IO::ByteFormat::LittleEndian.encode(padded_fb_len, header.to_slice[4, 4])
+        io.write(header.to_slice)
+        io.write(fb_bytes) if fb_bytes.size > 0
+        io.write(ZERO_PADDING_8[0, fb_pad]) if fb_pad > 0
+
+        written_body = 0_i64
+        segments.each do |seg|
+          sz = seg.byte_length
+          next if sz == 0_i64
+          case seg.kind
+          when .raw_bytes?
+            io.write(seg.raw)
+          when .utf8_offsets?
+            if (vc = seg.view_col).is_a?(Arrow::Utf8ViewArray | Arrow::BinaryViewArray)
+              write_utf8_offsets_to_io(vc, io)
+            end
+          when .utf8_data?
+            if (vc = seg.view_col).is_a?(Arrow::Utf8ViewArray | Arrow::BinaryViewArray)
+              write_utf8_data_to_io(vc, io, sz)
+            end
+          when .list_offsets?
+            write_list_offsets_to_io(seg.list_offsets, seg.list_len, seg.list_base, io)
+          end
+          rem = (sz & 7_i64).to_i32
+          if rem != 0
+            pad = 8 - rem
+            io.write(ZERO_PADDING_8[0, pad])
+            written_body += sz + pad.to_i64
+          else
+            written_body += sz
+          end
+        end
+
+        if written_body != body_length
+          raise Error.new("Arrow IPC body length mismatch: wrote #{written_body}, expected #{body_length}")
+        end
+
+        {meta_total, body_length}
+      end
+
       # Encodes a `RecordBatch` into `{raw_flatbuffer_message, aligned_data_body}`
       # with `bodyLength == aligned_data_body.size`, suitable for Arrow Flight
       # `FlightData.{data_header, data_body}`.
@@ -874,11 +2011,11 @@ module Arrow
           col_count = target.columns.size
           nodes = Array(FieldNode).new(col_count)
           buffers = Array(BufferMeta).new(col_count * 3)
-          chunks = Array(Bytes).new(col_count * 3)
+          segments = Array(BodySegment).new(col_count * 3)
           body_offset = 0_i64
 
           target.columns.each do |col|
-            body_offset = encode_column(col, nodes, buffers, chunks, body_offset, temp_arrays, temp_buffers, pool)
+            body_offset = plan_column(col, nodes, buffers, segments, body_offset, temp_arrays, temp_buffers, pool)
           end
 
           fb_bytes = MetadataCodec.encode_record_batch_message(
@@ -889,17 +2026,10 @@ module Arrow
           )
 
           body = if body_offset > 0_i64
-                   buf = Bytes.new(body_offset.to_i32, 0_u8)
-                   dst_ptr = buf.to_unsafe
-                   pos = 0_i64
-                   chunks.each do |chunk|
-                     sz = chunk.size
-                     next if sz == 0
-                     Intrinsics.memcpy((dst_ptr + pos).as(Void*), chunk.to_unsafe.as(Void*), sz.to_u64, false)
-                     pos += IPC.align8(sz.to_i64)
-                   end
-                   if pos != body_offset
-                     raise Error.new("Arrow IPC body length mismatch: wrote #{pos}, expected #{body_offset}")
+                   buf = alloc_uninitialized_bytes(body_offset.to_i32)
+                   written = write_segments_to_ptr(buf.to_unsafe, segments)
+                   if written != body_offset
+                     raise Error.new("Arrow IPC body length mismatch: wrote #{written}, expected #{body_offset}")
                    end
                    buf
                  else
@@ -930,11 +2060,11 @@ module Arrow
           col_count = target.columns.size
           nodes = Array(FieldNode).new(col_count)
           buffers = Array(BufferMeta).new(col_count * 3)
-          chunks = Array(Bytes).new(col_count * 3)
+          segments = Array(BodySegment).new(col_count * 3)
           body_offset = 0_i64
 
           target.columns.each do |col|
-            body_offset = encode_column(col, nodes, buffers, chunks, body_offset, temp_arrays, temp_buffers, pool)
+            body_offset = plan_column(col, nodes, buffers, segments, body_offset, temp_arrays, temp_buffers, pool)
           end
 
           stack_fb = uninitialized UInt8[2048]
@@ -946,11 +2076,213 @@ module Arrow
             body_offset,
           )
 
-          write_encapsulated_message(io, fb_bytes, chunks, body_offset)
+          write_encapsulated_segments(io, fb_bytes, segments, body_offset)
         ensure
           temp_buffers.each(&.release)
           temp_arrays.each(&.release)
           dense.try(&.release)
+        end
+      end
+
+      # Encodes an entire Arrow IPC Stream (`schema + batches + EOS`) into a single
+      # exact-sized `Bytes` allocation with zero intermediate `IO::Memory` reallocations
+      # and zero intermediate Utf8/offset temporary buffers.
+      protected def encode_stream_exact(
+        schema : Arrow::Schema,
+        batches : Array(Arrow::RecordBatch),
+        pool : Arrow::MemoryPool,
+      ) : Bytes
+        schema_fb = MetadataCodec.encode_schema_message(schema)
+        schema_padded = IPC.align8(schema_fb.size.to_i64).to_i32
+        schema_msg_len = 8 + schema_padded
+
+        denses = Array(Arrow::RecordBatch).new
+        temp_arrays = Array(Arrow::ColumnArray).new
+        temp_buffers = Array(Arrow::AlignedBuffer).new
+
+        begin
+          total_size = schema_msg_len.to_i64 + 8_i64 # schema + EOS
+          plans = Array({Bytes, Array(BodySegment), Int64}).new(batches.size)
+
+          batches.each do |batch|
+            dense = batch.filtered? ? Arrow::Kernels.compact(batch, pool) : nil
+            denses << dense if dense
+            target = dense || batch
+
+            col_count = target.columns.size
+            nodes = Array(FieldNode).new(col_count)
+            buffers = Array(BufferMeta).new(col_count * 3)
+            segments = Array(BodySegment).new(col_count * 3)
+            body_offset = 0_i64
+
+            target.columns.each do |col|
+              body_offset = plan_column(col, nodes, buffers, segments, body_offset, temp_arrays, temp_buffers, pool)
+            end
+
+            fb_bytes = MetadataCodec.encode_record_batch_message(
+              target.row_count.to_i64,
+              nodes,
+              buffers,
+              body_offset,
+            )
+            padded_fb = IPC.align8(fb_bytes.size.to_i64).to_i32
+            total_size += 8_i64 + padded_fb.to_i64 + body_offset
+            plans << {fb_bytes, segments, body_offset}
+          end
+
+          if total_size > Int32::MAX.to_i64
+            raise Error.new("Arrow IPC stream size #{total_size} exceeds maximum single Bytes capacity")
+          end
+
+          result = alloc_uninitialized_bytes(total_size.to_i32)
+          dst = result.to_unsafe
+          pos = 0_i64
+
+          # Write Schema message
+          IO::ByteFormat::LittleEndian.encode(CONTINUATION_MARKER, result[0, 4])
+          IO::ByteFormat::LittleEndian.encode(schema_padded, result[4, 4])
+          Intrinsics.memcpy((dst + 8).as(Void*), schema_fb.to_unsafe.as(Void*), schema_fb.size.to_u64, false) if schema_fb.size > 0
+          schema_pad = schema_padded - schema_fb.size
+          zero_pad_ptr(dst + 8 + schema_fb.size, schema_pad) if schema_pad > 0
+          pos = schema_msg_len.to_i64
+
+          # Write each RecordBatch message directly into `result`
+          plans.each do |fb_bytes, segments, body_offset|
+            padded_fb = IPC.align8(fb_bytes.size.to_i64).to_i32
+            fb_pad = padded_fb - fb_bytes.size
+            IO::ByteFormat::LittleEndian.encode(CONTINUATION_MARKER, result[pos.to_i32, 4])
+            IO::ByteFormat::LittleEndian.encode(padded_fb, result[pos.to_i32 + 4, 4])
+            pos += 8_i64
+            Intrinsics.memcpy((dst + pos).as(Void*), fb_bytes.to_unsafe.as(Void*), fb_bytes.size.to_u64, false) if fb_bytes.size > 0
+            pos += fb_bytes.size.to_i64
+            if fb_pad > 0
+              zero_pad_ptr(dst + pos, fb_pad)
+              pos += fb_pad.to_i64
+            end
+            written = write_segments_to_ptr(dst + pos, segments)
+            if written != body_offset
+              raise Error.new("Arrow IPC body length mismatch: wrote #{written}, expected #{body_offset}")
+            end
+            pos += body_offset
+          end
+
+          # Write EOS marker
+          Intrinsics.memcpy((dst + pos).as(Void*), EOS_MARKER.to_unsafe.as(Void*), 8_u64, false)
+          result
+        ensure
+          temp_buffers.each(&.release)
+          temp_arrays.each(&.release)
+          denses.each(&.release)
+        end
+      end
+
+      # Encodes an entire Arrow IPC File (Feather v2) directly into an empty writable
+      # `IO::Memory` with a single exact-sized allocation and zero intermediate buffers.
+      protected def write_file_into_memory(
+        io : IO::Memory,
+        schema : Arrow::Schema,
+        batches : Array(Arrow::RecordBatch),
+        pool : Arrow::MemoryPool,
+      ) : Nil
+        schema_fb = MetadataCodec.encode_schema_message(schema)
+        schema_padded = IPC.align8(schema_fb.size.to_i64).to_i32
+        schema_msg_len = 8 + schema_padded
+
+        denses = Array(Arrow::RecordBatch).new
+        temp_arrays = Array(Arrow::ColumnArray).new
+        temp_buffers = Array(Arrow::AlignedBuffer).new
+
+        begin
+          cur_pos = FILE_HEADER_MAGIC.size.to_i64 + schema_msg_len.to_i64
+          blocks = Array(Block).new(batches.size)
+          plans = Array({Bytes, Array(BodySegment), Int64}).new(batches.size)
+
+          batches.each do |batch|
+            dense = batch.filtered? ? Arrow::Kernels.compact(batch, pool) : nil
+            denses << dense if dense
+            target = dense || batch
+
+            col_count = target.columns.size
+            nodes = Array(FieldNode).new(col_count)
+            buffers = Array(BufferMeta).new(col_count * 3)
+            segments = Array(BodySegment).new(col_count * 3)
+            body_offset = 0_i64
+
+            target.columns.each do |col|
+              body_offset = plan_column(col, nodes, buffers, segments, body_offset, temp_arrays, temp_buffers, pool)
+            end
+
+            fb_bytes = MetadataCodec.encode_record_batch_message(
+              target.row_count.to_i64,
+              nodes,
+              buffers,
+              body_offset,
+            )
+            padded_fb = IPC.align8(fb_bytes.size.to_i64).to_i32
+            meta_len = 8 + padded_fb
+            blocks << Block.new(cur_pos, meta_len, body_offset)
+            cur_pos += meta_len.to_i64 + body_offset
+            plans << {fb_bytes, segments, body_offset}
+          end
+
+          footer_bytes = MetadataCodec.encode_footer(schema, [] of Block, blocks)
+          total_size = cur_pos + 8_i64 + footer_bytes.size.to_i64 + 10_i64
+          if total_size > Int32::MAX.to_i64
+            raise Error.new("Arrow IPC file size #{total_size} exceeds maximum single IO::Memory capacity")
+          end
+
+          total_i32 = total_size.to_i32
+          io.pos = total_i32 - 1
+          io.write_byte(0_u8)
+          out_slice = io.to_slice
+          dst = out_slice.to_unsafe
+
+          # Header magic + Schema message
+          Intrinsics.memcpy(dst.as(Void*), FILE_HEADER_MAGIC.to_unsafe.as(Void*), 8_u64, false)
+          pos = 8_i64
+          IO::ByteFormat::LittleEndian.encode(CONTINUATION_MARKER, out_slice[pos.to_i32, 4])
+          IO::ByteFormat::LittleEndian.encode(schema_padded, out_slice[pos.to_i32 + 4, 4])
+          pos += 8_i64
+          Intrinsics.memcpy((dst + pos).as(Void*), schema_fb.to_unsafe.as(Void*), schema_fb.size.to_u64, false) if schema_fb.size > 0
+          pos += schema_fb.size.to_i64
+          schema_pad = schema_padded - schema_fb.size
+          if schema_pad > 0
+            zero_pad_ptr(dst + pos, schema_pad)
+            pos += schema_pad.to_i64
+          end
+
+          # RecordBatch messages
+          plans.each do |fb_bytes, segments, body_offset|
+            padded_fb = IPC.align8(fb_bytes.size.to_i64).to_i32
+            fb_pad = padded_fb - fb_bytes.size
+            IO::ByteFormat::LittleEndian.encode(CONTINUATION_MARKER, out_slice[pos.to_i32, 4])
+            IO::ByteFormat::LittleEndian.encode(padded_fb, out_slice[pos.to_i32 + 4, 4])
+            pos += 8_i64
+            Intrinsics.memcpy((dst + pos).as(Void*), fb_bytes.to_unsafe.as(Void*), fb_bytes.size.to_u64, false) if fb_bytes.size > 0
+            pos += fb_bytes.size.to_i64
+            if fb_pad > 0
+              zero_pad_ptr(dst + pos, fb_pad)
+              pos += fb_pad.to_i64
+            end
+            written = write_segments_to_ptr(dst + pos, segments)
+            if written != body_offset
+              raise Error.new("Arrow IPC body length mismatch: wrote #{written}, expected #{body_offset}")
+            end
+            pos += body_offset
+          end
+
+          # EOS + Footer + FooterLen + Trailing Magic
+          Intrinsics.memcpy((dst + pos).as(Void*), EOS_MARKER.to_unsafe.as(Void*), 8_u64, false)
+          pos += 8_i64
+          Intrinsics.memcpy((dst + pos).as(Void*), footer_bytes.to_unsafe.as(Void*), footer_bytes.size.to_u64, false) if footer_bytes.size > 0
+          pos += footer_bytes.size.to_i64
+          IO::ByteFormat::LittleEndian.encode(footer_bytes.size.to_i32, out_slice[pos.to_i32, 4])
+          pos += 4_i64
+          Intrinsics.memcpy((dst + pos).as(Void*), FILE_MAGIC.to_unsafe.as(Void*), 6_u64, false)
+        ensure
+          temp_buffers.each(&.release)
+          temp_arrays.each(&.release)
+          denses.each(&.release)
         end
       end
 
@@ -961,17 +2293,33 @@ module Arrow
         schema : Arrow::Schema,
         pool : Arrow::MemoryPool,
       ) : Arrow::RecordBatch
-        row_count, nodes, buffers = MetadataCodec.parse_record_batch_meta(rb_table)
-        variadic_counts = MetadataCodec.parse_variadic_buffer_counts(rb_table)
+        row_count = rb_table.get_i64(0, 0_i64)
         if row_count < 0_i64 || row_count > Int32::MAX.to_i64
           raise Error.new("Invalid Arrow IPC RecordBatch row_count: #{row_count}")
         end
-        cursor = DecodeCursor.new(variadic_counts)
+
+        nodes_pos, nodes_len = if info = rb_table.vector_info(1, elem_size: 16)
+                                 info
+                               else
+                                 {0, 0}
+                               end
+        bufs_pos, bufs_len = if info = rb_table.vector_info(2, elem_size: 16)
+                               info
+                             else
+                               {0, 0}
+                             end
+        var_pos, var_len = if info = rb_table.vector_info(4, elem_size: 8)
+                             info
+                           else
+                             {0, 0}
+                           end
+
+        cursor = TableDecodeCursor.new(rb_table, nodes_pos, nodes_len, bufs_pos, bufs_len, var_pos, var_len)
         cols = Array(Arrow::ColumnArray).new(schema.size)
 
         begin
           schema.fields.each do |field|
-            cols << decode_column(field.data_type, cursor, nodes, buffers, body, pool)
+            cols << decode_column(field.data_type, pointerof(cursor), body, pool)
           end
           Arrow::RecordBatch.new(schema, cols, row_count.to_i32, nil)
         rescue ex
@@ -980,44 +2328,64 @@ module Arrow
         end
       end
 
-      private class DecodeCursor
-        property node_idx : Int32 = 0
-        property buf_idx : Int32 = 0
-        property variadic_idx : Int32 = 0
-        getter variadic_counts : Array(Int64)
+      # Stack-allocated zero-GC-allocation cursor reading FieldNodes, BufferMetas,
+      # and variadicBufferCounts directly from the FlatBuffers `RecordBatch` table.
+      private struct TableDecodeCursor
+        @table : FlatBuffers::Table
+        @nodes_pos : Int32
+        @nodes_len : Int32
+        @bufs_pos : Int32
+        @bufs_len : Int32
+        @var_pos : Int32
+        @var_len : Int32
+        @node_idx : Int32 = 0
+        @buf_idx : Int32 = 0
+        @var_idx : Int32 = 0
 
-        def initialize(@variadic_counts : Array(Int64) = [] of Int64)
+        def initialize(
+          @table : FlatBuffers::Table,
+          @nodes_pos : Int32,
+          @nodes_len : Int32,
+          @bufs_pos : Int32,
+          @bufs_len : Int32,
+          @var_pos : Int32,
+          @var_len : Int32,
+        )
         end
 
+        @[AlwaysInline]
         def has_variadic? : Bool
-          @variadic_idx < @variadic_counts.size
+          @var_idx < @var_len
         end
 
+        @[AlwaysInline]
         def next_variadic : Int64
-          if @variadic_idx >= @variadic_counts.size
-            raise Error.new("Arrow IPC RecordBatch missing variadicBufferCounts at index #{@variadic_idx}")
+          if @var_idx >= @var_len
+            raise Error.new("Arrow IPC RecordBatch missing variadicBufferCounts at index #{@var_idx}")
           end
-          c = @variadic_counts[@variadic_idx]
-          @variadic_idx += 1
-          c
+          val = @table.read_i64(@var_pos + @var_idx * 8)
+          @var_idx += 1
+          val
         end
 
-        def next_node(nodes : Array(FieldNode)) : FieldNode
-          if @node_idx >= nodes.size
+        @[AlwaysInline]
+        def next_node : FieldNode
+          if @node_idx >= @nodes_len
             raise Error.new("Arrow IPC RecordBatch missing FieldNode at index #{@node_idx}")
           end
-          n = nodes[@node_idx]
+          pos = @nodes_pos + @node_idx * 16
           @node_idx += 1
-          n
+          FieldNode.new(@table.read_i64(pos), @table.read_i64(pos + 8))
         end
 
-        def next_buffer(buffers : Array(BufferMeta)) : BufferMeta
-          if @buf_idx >= buffers.size
+        @[AlwaysInline]
+        def next_buffer : BufferMeta
+          if @buf_idx >= @bufs_len
             raise Error.new("Arrow IPC RecordBatch missing Buffer at index #{@buf_idx}")
           end
-          b = buffers[@buf_idx]
+          pos = @bufs_pos + @buf_idx * 16
           @buf_idx += 1
-          b
+          BufferMeta.new(@table.read_i64(pos), @table.read_i64(pos + 8))
         end
       end
 
@@ -1031,15 +2399,31 @@ module Arrow
         total
       end
 
-      private def push_buffer(
+      private def push_segment(
+        seg : BodySegment,
+        buffers : Array(BufferMeta),
+        segments : Array(BodySegment),
+        body_offset : Int64,
+      ) : Int64
+        sz = seg.byte_length
+        buffers << BufferMeta.new(body_offset, sz)
+        if sz > 0_i64
+          segments << seg
+          body_offset + IPC.align8(sz)
+        else
+          body_offset
+        end
+      end
+
+      private def push_raw_buffer(
         bytes : Bytes,
         buffers : Array(BufferMeta),
-        chunks : Array(Bytes),
+        segments : Array(BodySegment),
         body_offset : Int64,
       ) : Int64
         buffers << BufferMeta.new(body_offset, bytes.size.to_i64)
         if bytes.size > 0
-          chunks << bytes
+          segments << BodySegment.raw(bytes)
           body_offset + IPC.align8(bytes.size.to_i64)
         else
           body_offset
@@ -1086,31 +2470,31 @@ module Arrow
       private def push_validity(
         col : Arrow::ColumnArray,
         buffers : Array(BufferMeta),
-        chunks : Array(Bytes),
+        segments : Array(BodySegment),
         body_offset : Int64,
         temp_buffers : Array(Arrow::AlignedBuffer),
         pool : Arrow::MemoryPool,
       ) : Int64
         if (v = col.validity) && col.null_count > 0
-          push_buffer(extract_bitmap_bytes(v, temp_buffers, pool), buffers, chunks, body_offset)
+          push_raw_buffer(extract_bitmap_bytes(v, temp_buffers, pool), buffers, segments, body_offset)
         else
-          push_buffer(Bytes.empty, buffers, chunks, body_offset)
+          push_raw_buffer(Bytes.empty, buffers, segments, body_offset)
         end
       end
 
-      private def encode_list_or_map(
+      private def plan_list_or_map(
         col : Arrow::ListArray | Arrow::MapArray,
         child_col : Arrow::ColumnArray,
         nodes : Array(FieldNode),
         buffers : Array(BufferMeta),
-        chunks : Array(Bytes),
+        segments : Array(BodySegment),
         body_offset : Int64,
         temp_arrays : Array(Arrow::ColumnArray),
         temp_buffers : Array(Arrow::AlignedBuffer),
         pool : Arrow::MemoryPool,
       ) : Int64
         nodes << FieldNode.new(col.length.to_i64, col.null_count.to_i64)
-        body_offset = push_validity(col, buffers, chunks, body_offset, temp_buffers, pool)
+        body_offset = push_validity(col, buffers, segments, body_offset, temp_buffers, pool)
 
         src_offsets = col.offsets_ptr
         base = col.length > 0 ? src_offsets[0] : 0_i32
@@ -1118,26 +2502,14 @@ module Arrow
 
         if base == 0
           off_bytes = Bytes.new(src_offsets.as(Pointer(UInt8)), (col.length + 1) * 4)
-          body_offset = push_buffer(off_bytes, buffers, chunks, body_offset)
+          body_offset = push_raw_buffer(off_bytes, buffers, segments, body_offset)
         else
-          norm_buf = Arrow::AlignedBuffer.allocate((col.length.to_i64 + 1_i64) * 4_i64, pool: pool, zero: false)
-          temp_buffers << norm_buf
-          {% unless flag?(:big_endian) %}
-            dst_offsets = norm_buf.as_ptr(Int32)
-            i = 0
-            n_off = col.length + 1
-            while i < n_off
-              dst_offsets[i] = src_offsets[i] - base
-              i += 1
-            end
-          {% else %}
-            norm_slice = norm_buf.to_slice
-            (col.length + 1).times do |i|
-              val = src_offsets[i] - base
-              IO::ByteFormat::LittleEndian.encode(val, norm_slice[i * 4, 4])
-            end
-          {% end %}
-          body_offset = push_buffer(norm_buf.to_slice, buffers, chunks, body_offset)
+          body_offset = push_segment(
+            BodySegment.list_offsets(src_offsets, col.length, base),
+            buffers,
+            segments,
+            body_offset,
+          )
         end
 
         child = if base == 0 && end_idx == child_col.length
@@ -1148,14 +2520,14 @@ module Arrow
                   sliced
                 end
 
-        encode_column(child, nodes, buffers, chunks, body_offset, temp_arrays, temp_buffers, pool)
+        plan_column(child, nodes, buffers, segments, body_offset, temp_arrays, temp_buffers, pool)
       end
 
-      private def encode_column(
+      private def plan_column(
         col : Arrow::ColumnArray,
         nodes : Array(FieldNode),
         buffers : Array(BufferMeta),
-        chunks : Array(Bytes),
+        segments : Array(BodySegment),
         body_offset : Int64,
         temp_arrays : Array(Arrow::ColumnArray),
         temp_buffers : Array(Arrow::AlignedBuffer),
@@ -1164,45 +2536,45 @@ module Arrow
         if col.is_a?(Arrow::ConstantArray)
           mat = materialize_constant(col, pool)
           temp_arrays << mat
-          return encode_column(mat, nodes, buffers, chunks, body_offset, temp_arrays, temp_buffers, pool)
+          return plan_column(mat, nodes, buffers, segments, body_offset, temp_arrays, temp_buffers, pool)
         end
 
         case col
         when Arrow::BooleanArray
           nodes << FieldNode.new(col.length.to_i64, col.null_count.to_i64)
-          body_offset = push_validity(col, buffers, chunks, body_offset, temp_buffers, pool)
-          push_buffer(extract_bitmap_bytes(col.values, temp_buffers, pool), buffers, chunks, body_offset)
+          body_offset = push_validity(col, buffers, segments, body_offset, temp_buffers, pool)
+          push_raw_buffer(extract_bitmap_bytes(col.values, temp_buffers, pool), buffers, segments, body_offset)
         when Arrow::Int8Array
-          encode_primitive(col, nodes, buffers, chunks, body_offset, temp_buffers, pool)
+          plan_primitive(col, nodes, buffers, segments, body_offset, temp_buffers, pool)
         when Arrow::Int16Array
-          encode_primitive(col, nodes, buffers, chunks, body_offset, temp_buffers, pool)
+          plan_primitive(col, nodes, buffers, segments, body_offset, temp_buffers, pool)
         when Arrow::Int32Array
-          encode_primitive(col, nodes, buffers, chunks, body_offset, temp_buffers, pool)
+          plan_primitive(col, nodes, buffers, segments, body_offset, temp_buffers, pool)
         when Arrow::Int64Array
-          encode_primitive(col, nodes, buffers, chunks, body_offset, temp_buffers, pool)
+          plan_primitive(col, nodes, buffers, segments, body_offset, temp_buffers, pool)
         when Arrow::UInt8Array
-          encode_primitive(col, nodes, buffers, chunks, body_offset, temp_buffers, pool)
+          plan_primitive(col, nodes, buffers, segments, body_offset, temp_buffers, pool)
         when Arrow::UInt16Array
-          encode_primitive(col, nodes, buffers, chunks, body_offset, temp_buffers, pool)
+          plan_primitive(col, nodes, buffers, segments, body_offset, temp_buffers, pool)
         when Arrow::UInt32Array
-          encode_primitive(col, nodes, buffers, chunks, body_offset, temp_buffers, pool)
+          plan_primitive(col, nodes, buffers, segments, body_offset, temp_buffers, pool)
         when Arrow::UInt64Array
-          encode_primitive(col, nodes, buffers, chunks, body_offset, temp_buffers, pool)
+          plan_primitive(col, nodes, buffers, segments, body_offset, temp_buffers, pool)
         when Arrow::Float32Array
-          encode_primitive(col, nodes, buffers, chunks, body_offset, temp_buffers, pool)
+          plan_primitive(col, nodes, buffers, segments, body_offset, temp_buffers, pool)
         when Arrow::Float64Array
-          encode_primitive(col, nodes, buffers, chunks, body_offset, temp_buffers, pool)
+          plan_primitive(col, nodes, buffers, segments, body_offset, temp_buffers, pool)
         when Arrow::Utf8ViewArray, Arrow::BinaryViewArray
-          encode_utf8_as_arrow_utf8(col, nodes, buffers, chunks, body_offset, temp_buffers, pool)
+          plan_utf8_as_arrow_utf8(col, nodes, buffers, segments, body_offset, temp_buffers, pool)
         when Arrow::ListArray
-          encode_list_or_map(col, col.values, nodes, buffers, chunks, body_offset, temp_arrays, temp_buffers, pool)
+          plan_list_or_map(col, col.values, nodes, buffers, segments, body_offset, temp_arrays, temp_buffers, pool)
         when Arrow::MapArray
-          encode_list_or_map(col, col.entries, nodes, buffers, chunks, body_offset, temp_arrays, temp_buffers, pool)
+          plan_list_or_map(col, col.entries, nodes, buffers, segments, body_offset, temp_arrays, temp_buffers, pool)
         when Arrow::StructArray
           nodes << FieldNode.new(col.length.to_i64, col.null_count.to_i64)
-          body_offset = push_validity(col, buffers, chunks, body_offset, temp_buffers, pool)
+          body_offset = push_validity(col, buffers, segments, body_offset, temp_buffers, pool)
           col.children.each do |child|
-            body_offset = encode_column(child, nodes, buffers, chunks, body_offset, temp_arrays, temp_buffers, pool)
+            body_offset = plan_column(child, nodes, buffers, segments, body_offset, temp_arrays, temp_buffers, pool)
           end
           body_offset
         when Arrow::NullColumnArray
@@ -1211,10 +2583,10 @@ module Arrow
           body_offset
         when Arrow::Decimal128Array
           nodes << FieldNode.new(col.length.to_i64, col.null_count.to_i64)
-          body_offset = push_validity(col, buffers, chunks, body_offset, temp_buffers, pool)
+          body_offset = push_validity(col, buffers, segments, body_offset, temp_buffers, pool)
           byte_len = col.length * 16
           val_bytes = byte_len > 0 ? Bytes.new(col.values.data_ptr, byte_len) : Bytes.empty
-          push_buffer(val_bytes, buffers, chunks, body_offset)
+          push_raw_buffer(val_bytes, buffers, segments, body_offset)
         when Arrow::DictionaryArray
           mat = if col.values.is_a?(Arrow::Utf8ViewArray)
                   col.decode_utf8(pool)
@@ -1234,7 +2606,7 @@ module Arrow
                   end
                 end
           temp_arrays << mat
-          encode_column(mat, nodes, buffers, chunks, body_offset, temp_arrays, temp_buffers, pool)
+          plan_column(mat, nodes, buffers, segments, body_offset, temp_arrays, temp_buffers, pool)
         else
           raise UnsupportedError.new("Arrow IPC cannot encode column array type #{col.class}")
         end
@@ -1286,20 +2658,20 @@ module Arrow
         end
       end
 
-      private def encode_primitive(
+      private def plan_primitive(
         col : Arrow::PrimitiveArray(T),
         nodes : Array(FieldNode),
         buffers : Array(BufferMeta),
-        chunks : Array(Bytes),
+        segments : Array(BodySegment),
         body_offset : Int64,
         temp_buffers : Array(Arrow::AlignedBuffer),
         pool : Arrow::MemoryPool,
       ) : Int64 forall T
         nodes << FieldNode.new(col.length.to_i64, col.null_count.to_i64)
-        body_offset = push_validity(col, buffers, chunks, body_offset, temp_buffers, pool)
+        body_offset = push_validity(col, buffers, segments, body_offset, temp_buffers, pool)
         byte_len = col.length * sizeof(T)
         val_bytes = byte_len > 0 ? Bytes.new(col.values.data_ptr, byte_len) : Bytes.empty
-        push_buffer(val_bytes, buffers, chunks, body_offset)
+        push_raw_buffer(val_bytes, buffers, segments, body_offset)
       end
 
       @[AlwaysInline]
@@ -1318,11 +2690,11 @@ module Arrow
         end
       end
 
-      private def encode_utf8_as_arrow_utf8(
+      private def plan_utf8_as_arrow_utf8(
         col : Arrow::Utf8ViewArray | Arrow::BinaryViewArray,
         nodes : Array(FieldNode),
         buffers : Array(BufferMeta),
-        chunks : Array(Bytes),
+        segments : Array(BodySegment),
         body_offset : Int64,
         temp_buffers : Array(Arrow::AlignedBuffer),
         pool : Arrow::MemoryPool,
@@ -1330,276 +2702,25 @@ module Arrow
         len = col.length
         null_cnt = col.null_count
         nodes << FieldNode.new(len.to_i64, null_cnt.to_i64)
-        body_offset = push_validity(col, buffers, chunks, body_offset, temp_buffers, pool)
+        body_offset = push_validity(col, buffers, segments, body_offset, temp_buffers, pool)
 
         offsets_byte_len = (len.to_i64 + 1_i64) * 4_i64
-
-        # Fast path for empty or all-null columns: zero-filled offsets + empty data buffer.
-        if len == 0 || null_cnt == len
-          offsets_buf = Arrow::AlignedBuffer.allocate(offsets_byte_len, pool: pool, zero: true)
-          temp_buffers << offsets_buf
-          body_offset = push_buffer(offsets_buf.to_slice, buffers, chunks, body_offset)
-          return push_buffer(Bytes.empty, buffers, chunks, body_offset)
-        end
-
-        offsets_buf = Arrow::AlignedBuffer.allocate(offsets_byte_len, pool: pool, zero: false)
-        temp_buffers << offsets_buf
-        views_ptr = col.views_ptr
-        data_bufs = col.data_buffers
-        total_data = 0_i64
-
-        if null_cnt == 0
-          # Pass 1 (non-null): compute offsets directly from StringView lengths.
-          {% unless flag?(:big_endian) %}
-            offsets_ptr = offsets_buf.as_ptr(Int32)
-            offsets_ptr[0] = 0_i32
-            i = 0
-            while i < len
-              total_data += views_ptr[i].length.to_i64
-              offsets_ptr[i + 1] = total_data.to_i32!
-              i += 1
-            end
-          {% else %}
-            off_slice = offsets_buf.to_slice
-            IO::ByteFormat::LittleEndian.encode(0_i32, off_slice[0, 4])
-            i = 0
-            while i < len
-              total_data += views_ptr[i].length.to_i64
-              IO::ByteFormat::LittleEndian.encode(total_data.to_i32!, off_slice[(i + 1) * 4, 4])
-              i += 1
-            end
-          {% end %}
-
-          if total_data > Int32::MAX.to_i64
-            raise Error.new("Arrow IPC Utf8 column data size #{total_data} exceeds 32-bit offset limit")
-          end
-
-          # Pass 2 (non-null): pack bytes into a single off-heap buffer with 16-byte slack
-          # so inline <= 12B strings copy via fixed 8+4 byte unaligned loads/stores (zero libc calls).
-          data_bytes = if total_data > 0_i64
-                         data_buf = Arrow::AlignedBuffer.allocate(total_data + 16_i64, pool: pool, zero: false)
-                         temp_buffers << data_buf
-                         data_ptr = data_buf.data_ptr
-                         pos = 0_i64
-
-                         if data_bufs.empty?
-                           # Every string is guaranteed inline (<= 12 bytes).
-                           i = 0
-                           while i < len
-                             v_ptr = views_ptr + i
-                             slen = v_ptr.value.length
-                             if slen > 0
-                               src = v_ptr.as(Pointer(UInt8)) + 4
-                               dst = data_ptr + pos
-                               Intrinsics.memcpy(dst.as(Void*), src.as(Void*), 8_u64, false)
-                               Intrinsics.memcpy((dst + 8).as(Void*), (src + 8).as(Void*), 4_u64, false)
-                               pos += slen
-                             end
-                             i += 1
-                           end
-                         elsif data_bufs.size == 1
-                           single_src = data_bufs.to_unsafe[0].data_ptr
-                           i = 0
-                           while i < len
-                             v_ptr = views_ptr + i
-                             slen = v_ptr.value.length
-                             if slen <= Arrow::StringView::INLINE_MAX_LEN
-                               if slen > 0
-                                 src = v_ptr.as(Pointer(UInt8)) + 4
-                                 dst = data_ptr + pos
-                                 Intrinsics.memcpy(dst.as(Void*), src.as(Void*), 8_u64, false)
-                                 Intrinsics.memcpy((dst + 8).as(Void*), (src + 8).as(Void*), 4_u64, false)
-                                 pos += slen
-                               end
-                             else
-                               src = single_src + v_ptr.value.buffer_offset
-                               copy_outline_bytes(data_ptr + pos, src, slen)
-                               pos += slen
-                             end
-                             i += 1
-                           end
-                         elsif data_bufs.size <= 64
-                           buf_ptrs = uninitialized Pointer(UInt8)[64]
-                           n_bufs = data_bufs.size
-                           db_raw = data_bufs.to_unsafe
-                           bi = 0
-                           while bi < n_bufs
-                             buf_ptrs[bi] = db_raw[bi].data_ptr
-                             bi += 1
-                           end
-                           i = 0
-                           while i < len
-                             v_ptr = views_ptr + i
-                             slen = v_ptr.value.length
-                             if slen <= Arrow::StringView::INLINE_MAX_LEN
-                               if slen > 0
-                                 src = v_ptr.as(Pointer(UInt8)) + 4
-                                 dst = data_ptr + pos
-                                 Intrinsics.memcpy(dst.as(Void*), src.as(Void*), 8_u64, false)
-                                 Intrinsics.memcpy((dst + 8).as(Void*), (src + 8).as(Void*), 4_u64, false)
-                                 pos += slen
-                               end
-                             else
-                               src = buf_ptrs[v_ptr.value.buffer_index] + v_ptr.value.buffer_offset
-                               copy_outline_bytes(data_ptr + pos, src, slen)
-                               pos += slen
-                             end
-                             i += 1
-                           end
-                         else
-                           db_raw = data_bufs.to_unsafe
-                           i = 0
-                           while i < len
-                             v_ptr = views_ptr + i
-                             slen = v_ptr.value.length
-                             if slen <= Arrow::StringView::INLINE_MAX_LEN
-                               if slen > 0
-                                 src = v_ptr.as(Pointer(UInt8)) + 4
-                                 dst = data_ptr + pos
-                                 Intrinsics.memcpy(dst.as(Void*), src.as(Void*), 8_u64, false)
-                                 Intrinsics.memcpy((dst + 8).as(Void*), (src + 8).as(Void*), 4_u64, false)
-                                 pos += slen
-                               end
-                             else
-                               src = db_raw[v_ptr.value.buffer_index].data_ptr + v_ptr.value.buffer_offset
-                               copy_outline_bytes(data_ptr + pos, src, slen)
-                               pos += slen
-                             end
-                             i += 1
-                           end
-                         end
-
-                         Bytes.new(data_ptr, total_data.to_i32)
-                       else
-                         Bytes.empty
-                       end
-
-          body_offset = push_buffer(offsets_buf.to_slice, buffers, chunks, body_offset)
-          return push_buffer(data_bytes, buffers, chunks, body_offset)
-        end
-
-        # Nullable path (0 < null_cnt < len).
-        validity = col.validity.not_nil!
-        val_ptr = validity.buffer.data_ptr
-        val_bit_off = validity.bit_offset
-
-        {% unless flag?(:big_endian) %}
-          offsets_ptr = offsets_buf.as_ptr(Int32)
-          offsets_ptr[0] = 0_i32
-          i = 0
-          while i < len
-            bit_idx = val_bit_off + i
-            if ((val_ptr[bit_idx >> 3] >> (bit_idx & 7)) & 1_u8) != 0_u8
-              total_data += views_ptr[i].length.to_i64
-            end
-            offsets_ptr[i + 1] = total_data.to_i32!
-            i += 1
-          end
-        {% else %}
-          off_slice = offsets_buf.to_slice
-          IO::ByteFormat::LittleEndian.encode(0_i32, off_slice[0, 4])
-          i = 0
-          while i < len
-            bit_idx = val_bit_off + i
-            if ((val_ptr[bit_idx >> 3] >> (bit_idx & 7)) & 1_u8) != 0_u8
-              total_data += views_ptr[i].length.to_i64
-            end
-            IO::ByteFormat::LittleEndian.encode(total_data.to_i32!, off_slice[(i + 1) * 4, 4])
-            i += 1
-          end
-        {% end %}
-
+        total_data = compute_utf8_total_bytes(col)
         if total_data > Int32::MAX.to_i64
           raise Error.new("Arrow IPC Utf8 column data size #{total_data} exceeds 32-bit offset limit")
         end
 
-        data_bytes = if total_data > 0_i64
-                       data_buf = Arrow::AlignedBuffer.allocate(total_data + 16_i64, pool: pool, zero: false)
-                       temp_buffers << data_buf
-                       data_ptr = data_buf.data_ptr
-                       pos = 0_i64
-
-                       if data_bufs.empty?
-                         i = 0
-                         while i < len
-                           bit_idx = val_bit_off + i
-                           if ((val_ptr[bit_idx >> 3] >> (bit_idx & 7)) & 1_u8) != 0_u8
-                             v_ptr = views_ptr + i
-                             slen = v_ptr.value.length
-                             if slen > 0
-                               src = v_ptr.as(Pointer(UInt8)) + 4
-                               dst = data_ptr + pos
-                               Intrinsics.memcpy(dst.as(Void*), src.as(Void*), 8_u64, false)
-                               Intrinsics.memcpy((dst + 8).as(Void*), (src + 8).as(Void*), 4_u64, false)
-                               pos += slen
-                             end
-                           end
-                           i += 1
-                         end
-                       elsif data_bufs.size <= 64
-                         null_buf_ptrs = uninitialized Pointer(UInt8)[64]
-                         n_bufs = data_bufs.size
-                         db_raw = data_bufs.to_unsafe
-                         bi = 0
-                         while bi < n_bufs
-                           null_buf_ptrs[bi] = db_raw[bi].data_ptr
-                           bi += 1
-                         end
-                         i = 0
-                         while i < len
-                           bit_idx = val_bit_off + i
-                           if ((val_ptr[bit_idx >> 3] >> (bit_idx & 7)) & 1_u8) != 0_u8
-                             v_ptr = views_ptr + i
-                             slen = v_ptr.value.length
-                             if slen <= Arrow::StringView::INLINE_MAX_LEN
-                               if slen > 0
-                                 src = v_ptr.as(Pointer(UInt8)) + 4
-                                 dst = data_ptr + pos
-                                 Intrinsics.memcpy(dst.as(Void*), src.as(Void*), 8_u64, false)
-                                 Intrinsics.memcpy((dst + 8).as(Void*), (src + 8).as(Void*), 4_u64, false)
-                                 pos += slen
-                               end
-                             else
-                               src = null_buf_ptrs[v_ptr.value.buffer_index] + v_ptr.value.buffer_offset
-                               copy_outline_bytes(data_ptr + pos, src, slen)
-                               pos += slen
-                             end
-                           end
-                           i += 1
-                         end
-                       else
-                         db_raw = data_bufs.to_unsafe
-                         i = 0
-                         while i < len
-                           bit_idx = val_bit_off + i
-                           if ((val_ptr[bit_idx >> 3] >> (bit_idx & 7)) & 1_u8) != 0_u8
-                             v_ptr = views_ptr + i
-                             slen = v_ptr.value.length
-                             if slen <= Arrow::StringView::INLINE_MAX_LEN
-                               if slen > 0
-                                 src = v_ptr.as(Pointer(UInt8)) + 4
-                                 dst = data_ptr + pos
-                                 Intrinsics.memcpy(dst.as(Void*), src.as(Void*), 8_u64, false)
-                                 Intrinsics.memcpy((dst + 8).as(Void*), (src + 8).as(Void*), 4_u64, false)
-                                 pos += slen
-                               end
-                             else
-                               src = db_raw[v_ptr.value.buffer_index].data_ptr + v_ptr.value.buffer_offset
-                               copy_outline_bytes(data_ptr + pos, src, slen)
-                               pos += slen
-                             end
-                           end
-                           i += 1
-                         end
-                       end
-
-                       Bytes.new(data_ptr, total_data.to_i32)
-                     else
-                       Bytes.empty
-                     end
-
-        body_offset = push_buffer(offsets_buf.to_slice, buffers, chunks, body_offset)
-        push_buffer(data_bytes, buffers, chunks, body_offset)
+        body_offset = push_segment(
+          BodySegment.utf8_offsets(col, offsets_byte_len),
+          buffers,
+          segments,
+          body_offset,
+        )
+        if total_data > 0_i64
+          push_segment(BodySegment.utf8_data(col, total_data), buffers, segments, body_offset)
+        else
+          push_raw_buffer(Bytes.empty, buffers, segments, body_offset)
+        end
       end
 
       private def materialize_constant(
@@ -1774,52 +2895,50 @@ module Arrow
 
       private def decode_column(
         dt : Arrow::DataType,
-        cursor : DecodeCursor,
-        nodes : Array(FieldNode),
-        buffers : Array(BufferMeta),
+        cursor : Pointer(TableDecodeCursor),
         body : Bytes,
         pool : Arrow::MemoryPool,
       ) : Arrow::ColumnArray
         case dt.kind
         when .boolean?
-          decode_boolean(cursor, nodes, buffers, body, pool)
+          decode_boolean(cursor, body, pool)
         when .int8?
-          decode_primitive(Int8, dt, cursor, nodes, buffers, body, pool)
+          decode_primitive(Int8, dt, cursor, body, pool)
         when .int16?
-          decode_primitive(Int16, dt, cursor, nodes, buffers, body, pool)
+          decode_primitive(Int16, dt, cursor, body, pool)
         when .int32?, .date32?
-          decode_primitive(Int32, dt, cursor, nodes, buffers, body, pool)
+          decode_primitive(Int32, dt, cursor, body, pool)
         when .int64?, .timestamp?, .duration?
-          decode_primitive(Int64, dt, cursor, nodes, buffers, body, pool)
+          decode_primitive(Int64, dt, cursor, body, pool)
         when .uint8?
-          decode_primitive(UInt8, dt, cursor, nodes, buffers, body, pool)
+          decode_primitive(UInt8, dt, cursor, body, pool)
         when .uint16?
-          decode_primitive(UInt16, dt, cursor, nodes, buffers, body, pool)
+          decode_primitive(UInt16, dt, cursor, body, pool)
         when .uint32?
-          decode_primitive(UInt32, dt, cursor, nodes, buffers, body, pool)
+          decode_primitive(UInt32, dt, cursor, body, pool)
         when .uint64?
-          decode_primitive(UInt64, dt, cursor, nodes, buffers, body, pool)
+          decode_primitive(UInt64, dt, cursor, body, pool)
         when .float32?
-          decode_primitive(Float32, dt, cursor, nodes, buffers, body, pool)
+          decode_primitive(Float32, dt, cursor, body, pool)
         when .float64?
-          decode_primitive(Float64, dt, cursor, nodes, buffers, body, pool)
+          decode_primitive(Float64, dt, cursor, body, pool)
         when .utf8_view?
-          decode_utf8_to_view(cursor, nodes, buffers, body, pool)
+          decode_utf8_to_view(cursor, body, pool)
         when .binary_view?
-          decode_binary_to_view(cursor, nodes, buffers, body, pool)
+          decode_binary_to_view(cursor, body, pool)
         when .null?
-          node = cursor.next_node(nodes)
+          node = cursor.value.next_node
           Arrow::NullColumnArray.new(node.length.to_i32)
         when .decimal128?
-          decode_decimal128(dt, cursor, nodes, buffers, body, pool)
+          decode_decimal128(dt, cursor, body, pool)
         when .list?
-          decode_list(dt, cursor, nodes, buffers, body, pool)
+          decode_list(dt, cursor, body, pool)
         when .struct?
-          decode_struct(dt, cursor, nodes, buffers, body, pool)
+          decode_struct(dt, cursor, body, pool)
         when .map?
-          decode_map(dt, cursor, nodes, buffers, body, pool)
+          decode_map(dt, cursor, body, pool)
         when .dictionary?
-          decoded = decode_column(dt.dict_value_type, cursor, nodes, buffers, body, pool)
+          decoded = decode_column(dt.dict_value_type, cursor, body, pool)
           if decoded.is_a?(Arrow::Utf8ViewArray)
             begin
               Arrow::DictionaryArray.encode(decoded, pool)
@@ -1835,15 +2954,13 @@ module Arrow
       end
 
       private def decode_boolean(
-        cursor : DecodeCursor,
-        nodes : Array(FieldNode),
-        buffers : Array(BufferMeta),
+        cursor : Pointer(TableDecodeCursor),
         body : Bytes,
         pool : Arrow::MemoryPool,
       ) : Arrow::BooleanArray
-        node = cursor.next_node(nodes)
-        val_meta = cursor.next_buffer(buffers)
-        data_meta = cursor.next_buffer(buffers)
+        node = cursor.value.next_node
+        val_meta = cursor.value.next_buffer
+        data_meta = cursor.value.next_buffer
         len = validate_node_length(node)
 
         validity = decode_validity(val_meta, body, len, node.null_count, pool)
@@ -1875,15 +2992,13 @@ module Arrow
       private def decode_primitive(
         type : T.class,
         dt : Arrow::DataType,
-        cursor : DecodeCursor,
-        nodes : Array(FieldNode),
-        buffers : Array(BufferMeta),
+        cursor : Pointer(TableDecodeCursor),
         body : Bytes,
         pool : Arrow::MemoryPool,
       ) : Arrow::PrimitiveArray(T) forall T
-        node = cursor.next_node(nodes)
-        val_meta = cursor.next_buffer(buffers)
-        data_meta = cursor.next_buffer(buffers)
+        node = cursor.value.next_node
+        val_meta = cursor.value.next_buffer
+        data_meta = cursor.value.next_buffer
         len = validate_node_length(node)
 
         validity = decode_validity(val_meta, body, len, node.null_count, pool)
@@ -1959,46 +3074,40 @@ module Arrow
       end
 
       private def decode_utf8_to_view(
-        cursor : DecodeCursor,
-        nodes : Array(FieldNode),
-        buffers : Array(BufferMeta),
+        cursor : Pointer(TableDecodeCursor),
         body : Bytes,
         pool : Arrow::MemoryPool,
       ) : Arrow::Utf8ViewArray
-        views_buf, data_bufs, len, validity = decode_var_bytes_buffers(cursor, nodes, buffers, body, pool)
+        views_buf, data_bufs, len, validity = decode_var_bytes_buffers(cursor, body, pool)
         Arrow::Utf8ViewArray.new(views_buf, data_bufs, len, validity)
       end
 
       private def decode_binary_to_view(
-        cursor : DecodeCursor,
-        nodes : Array(FieldNode),
-        buffers : Array(BufferMeta),
+        cursor : Pointer(TableDecodeCursor),
         body : Bytes,
         pool : Arrow::MemoryPool,
       ) : Arrow::BinaryViewArray
-        views_buf, data_bufs, len, validity = decode_var_bytes_buffers(cursor, nodes, buffers, body, pool)
+        views_buf, data_bufs, len, validity = decode_var_bytes_buffers(cursor, body, pool)
         Arrow::BinaryViewArray.new(views_buf, data_bufs, len, validity)
       end
 
       private def decode_var_bytes_buffers(
-        cursor : DecodeCursor,
-        nodes : Array(FieldNode),
-        buffers : Array(BufferMeta),
+        cursor : Pointer(TableDecodeCursor),
         body : Bytes,
         pool : Arrow::MemoryPool,
       ) : {Arrow::AlignedBuffer, Array(Arrow::AlignedBuffer), Int32, Arrow::ValidityBitmap?}
-        node = cursor.next_node(nodes)
-        val_meta = cursor.next_buffer(buffers)
-        second_meta = cursor.next_buffer(buffers)
+        node = cursor.value.next_node
+        val_meta = cursor.value.next_buffer
+        second_meta = cursor.value.next_buffer
         len = validate_node_length(node)
 
         # Native Arrow Utf8View / BinaryView layout (variadicBufferCounts present):
         # [validity, views (len * 16 bytes), data_buf_0, ..., data_buf_(n-1)]
-        if cursor.has_variadic? && (len == 0 ? second_meta.length == 0_i64 : second_meta.length == len.to_i64 * 16_i64)
-          return decode_native_view_buffers(node, val_meta, second_meta, len, cursor, buffers, body, pool)
+        if cursor.value.has_variadic? && (len == 0 ? second_meta.length == 0_i64 : second_meta.length == len.to_i64 * 16_i64)
+          return decode_native_view_buffers(node, val_meta, second_meta, len, cursor, body, pool)
         end
 
-        data_meta = cursor.next_buffer(buffers)
+        data_meta = cursor.value.next_buffer
         off_bytes = slice_body(body, second_meta)
         data_bytes = slice_body(body, data_meta)
 
@@ -2050,13 +3159,72 @@ module Arrow
                 i += 1
               end
             else
-              # Nullable 32-bit Arrow Utf8 / Binary path (`validity.bit_offset == 0`).
+              # Nullable 32-bit Arrow Utf8 / Binary path (`validity.bit_offset == 0`):
+              # Word-at-a-time validity dispatch with rolling `s = e`.
               val_ptr = validity.buffer.data_ptr
-              i = 0
+              words_ptr = val_ptr.as(Pointer(UInt64))
+              full_words = len >> 6
+              s = read_le_i32(off_ptr, 0)
+              w = 0
+              while w < full_words
+                word = words_ptr[w]
+                base = w << 6
+                if word == UInt64::MAX
+                  k = 0
+                  while k < 64
+                    idx = base + k
+                    e = read_le_i32(off_ptr, (idx + 1) * 4)
+                    if s.to_u32! > e.to_u32! || e.to_u32! > data_size_u32
+                      raise Error.new("Arrow IPC Utf8 offsets [#{s}, #{e}) out of bounds for data size #{data_size}")
+                    end
+                    slen = e - s
+                    v_ptr = views_ptr + idx
+                    if slen <= Arrow::StringView::INLINE_MAX_LEN
+                      write_inline_view(v_ptr, data_ptr + s, slen)
+                    else
+                      has_outline = true
+                      prefix = read_u32_unaligned(data_ptr + s)
+                      v_ptr.value = Arrow::StringView.new(slen, prefix, 0, s)
+                    end
+                    s = e
+                    k += 1
+                  end
+                elsif word == 0_u64
+                  Intrinsics.memset((views_ptr + base).as(Void*), 0_u8, 64_u64 * 16_u64, false)
+                  s = read_le_i32(off_ptr, (base + 64) * 4)
+                else
+                  k = 0
+                  while k < 64
+                    idx = base + k
+                    e = read_le_i32(off_ptr, (idx + 1) * 4)
+                    if (word & 1_u64) != 0_u64
+                      if s.to_u32! > e.to_u32! || e.to_u32! > data_size_u32
+                        raise Error.new("Arrow IPC Utf8 offsets [#{s}, #{e}) out of bounds for data size #{data_size}")
+                      end
+                      slen = e - s
+                      v_ptr = views_ptr + idx
+                      if slen <= Arrow::StringView::INLINE_MAX_LEN
+                        write_inline_view(v_ptr, data_ptr + s, slen)
+                      else
+                        has_outline = true
+                        prefix = read_u32_unaligned(data_ptr + s)
+                        v_ptr.value = Arrow::StringView.new(slen, prefix, 0, s)
+                      end
+                    else
+                      views_ptr[idx] = Arrow::StringView.new
+                    end
+                    s = e
+                    word >>= 1
+                    k += 1
+                  end
+                end
+                w += 1
+              end
+
+              i = full_words << 6
               while i < len
+                e = read_le_i32(off_ptr, (i + 1) * 4)
                 if ((val_ptr[i >> 3] >> (i & 7)) & 1_u8) != 0_u8
-                  s = read_le_i32(off_ptr, i * 4)
-                  e = read_le_i32(off_ptr, (i + 1) * 4)
                   if s.to_u32! > e.to_u32! || e.to_u32! > data_size_u32
                     raise Error.new("Arrow IPC Utf8 offsets [#{s}, #{e}) out of bounds for data size #{data_size}")
                   end
@@ -2072,6 +3240,7 @@ module Arrow
                 else
                   views_ptr[i] = Arrow::StringView.new
                 end
+                s = e
                 i += 1
               end
             end
@@ -2128,12 +3297,11 @@ module Arrow
         val_meta : BufferMeta,
         views_meta : BufferMeta,
         len : Int32,
-        cursor : DecodeCursor,
-        buffers : Array(BufferMeta),
+        cursor : Pointer(TableDecodeCursor),
         body : Bytes,
         pool : Arrow::MemoryPool,
       ) : {Arrow::AlignedBuffer, Array(Arrow::AlignedBuffer), Int32, Arrow::ValidityBitmap?}
-        n_variadic = cursor.next_variadic
+        n_variadic = cursor.value.next_variadic
         if n_variadic < 0_i64 || n_variadic > 100_000_i64
           raise Error.new("Invalid Arrow IPC variadic buffer count: #{n_variadic}")
         end
@@ -2155,7 +3323,7 @@ module Arrow
           Intrinsics.memcpy(vb.data_ptr.as(Void*), views_raw.to_unsafe.as(Void*), views_bytes_needed.to_u64, false) if views_bytes_needed > 0_i64
 
           n_variadic.to_i32.times do
-            dm = cursor.next_buffer(buffers)
+            dm = cursor.value.next_buffer
             raw = slice_body(body, dm)
             ab = Arrow::AlignedBuffer.allocate(raw.size.to_i64, pool: pool, zero: false)
             Intrinsics.memcpy(ab.data_ptr.as(Void*), raw.to_unsafe.as(Void*), raw.size.to_u64, false) if raw.size > 0
@@ -2196,15 +3364,13 @@ module Arrow
 
       private def decode_decimal128(
         dt : Arrow::DataType,
-        cursor : DecodeCursor,
-        nodes : Array(FieldNode),
-        buffers : Array(BufferMeta),
+        cursor : Pointer(TableDecodeCursor),
         body : Bytes,
         pool : Arrow::MemoryPool,
       ) : Arrow::Decimal128Array
-        node = cursor.next_node(nodes)
-        val_meta = cursor.next_buffer(buffers)
-        data_meta = cursor.next_buffer(buffers)
+        node = cursor.value.next_node
+        val_meta = cursor.value.next_buffer
+        data_meta = cursor.value.next_buffer
         len = validate_node_length(node)
 
         validity = decode_validity(val_meta, body, len, node.null_count, pool)
@@ -2228,15 +3394,13 @@ module Arrow
 
       private def decode_map(
         dt : Arrow::DataType,
-        cursor : DecodeCursor,
-        nodes : Array(FieldNode),
-        buffers : Array(BufferMeta),
+        cursor : Pointer(TableDecodeCursor),
         body : Bytes,
         pool : Arrow::MemoryPool,
       ) : Arrow::MapArray
-        node = cursor.next_node(nodes)
-        val_meta = cursor.next_buffer(buffers)
-        off_meta = cursor.next_buffer(buffers)
+        node = cursor.value.next_node
+        val_meta = cursor.value.next_buffer
+        off_meta = cursor.value.next_buffer
         len = validate_node_length(node)
 
         validity = decode_validity(val_meta, body, len, node.null_count, pool)
@@ -2257,7 +3421,7 @@ module Arrow
             {dt.map_key_name, dt.map_key_type},
             {dt.map_value_name, dt.map_value_type},
           ])
-          ch = decode_struct(entries_dt, cursor, nodes, buffers, body, pool)
+          ch = decode_struct(entries_dt, cursor, body, pool)
           entries = ch
           Arrow::MapArray.new(ob, ch, len, validity, 0, dt)
         rescue ex
@@ -2270,15 +3434,13 @@ module Arrow
 
       private def decode_list(
         dt : Arrow::DataType,
-        cursor : DecodeCursor,
-        nodes : Array(FieldNode),
-        buffers : Array(BufferMeta),
+        cursor : Pointer(TableDecodeCursor),
         body : Bytes,
         pool : Arrow::MemoryPool,
       ) : Arrow::ListArray
-        node = cursor.next_node(nodes)
-        val_meta = cursor.next_buffer(buffers)
-        off_meta = cursor.next_buffer(buffers)
+        node = cursor.value.next_node
+        val_meta = cursor.value.next_buffer
+        off_meta = cursor.value.next_buffer
         len = validate_node_length(node)
 
         validity = decode_validity(val_meta, body, len, node.null_count, pool)
@@ -2295,7 +3457,7 @@ module Arrow
           off_buf = ob
           Intrinsics.memcpy(ob.data_ptr.as(Void*), raw_off.to_unsafe.as(Void*), copy_len.to_u64, false) if copy_len > 0
 
-          ch = decode_column(dt.list_element_type, cursor, nodes, buffers, body, pool)
+          ch = decode_column(dt.list_element_type, cursor, body, pool)
           child = ch
           Arrow::ListArray.new(ob, ch, len, validity, 0, dt)
         rescue ex
@@ -2308,14 +3470,12 @@ module Arrow
 
       private def decode_struct(
         dt : Arrow::DataType,
-        cursor : DecodeCursor,
-        nodes : Array(FieldNode),
-        buffers : Array(BufferMeta),
+        cursor : Pointer(TableDecodeCursor),
         body : Bytes,
         pool : Arrow::MemoryPool,
       ) : Arrow::StructArray
-        node = cursor.next_node(nodes)
-        val_meta = cursor.next_buffer(buffers)
+        node = cursor.value.next_node
+        val_meta = cursor.value.next_buffer
         len = node.length.to_i32
 
         validity = decode_validity(val_meta, body, len, node.null_count, pool)
@@ -2324,7 +3484,7 @@ module Arrow
         children = Array(Arrow::ColumnArray).new(struct_fields.size)
         begin
           struct_fields.each do |_, cdt|
-            children << decode_column(cdt, cursor, nodes, buffers, body, pool)
+            children << decode_column(cdt, cursor, body, pool)
           end
           Arrow::StructArray.new(names, children, len, validity, dt)
         rescue ex
@@ -2383,12 +3543,7 @@ module Arrow
         batches : Array(Arrow::RecordBatch),
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
       ) : Bytes
-        io = IO::Memory.new
-        writer = new(io, schema, pool)
-        writer.write_schema(schema)
-        batches.each { |b| writer.write_batch(b, pool) }
-        writer.finish
-        io.to_slice
+        WireCodec.encode_stream_exact(schema, batches, pool)
       end
 
       def self.write_stream(
@@ -2549,6 +3704,10 @@ module Arrow
         batches : Array(Arrow::RecordBatch),
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
       ) : Nil
+        if io.is_a?(IO::Memory) && io.writable? && io.pos == 0 && io.bytesize == 0
+          WireCodec.write_file_into_memory(io, schema, batches, pool)
+          return
+        end
         writer = new(io, schema, pool)
         writer.write_schema(schema)
         batches.each { |b| writer.write_batch(b, pool) }
@@ -2616,6 +3775,26 @@ module Arrow
       end
 
       def self.read_footer(io : IO) : Footer
+        if io.is_a?(IO::Memory) && !io.writable?
+          raw = io.to_slice
+          file_size = raw.size.to_i64
+          if file_size < 18_i64
+            raise Error.new("Arrow IPC file too small (#{file_size} bytes)")
+          end
+          unless raw[0, 6] == FILE_MAGIC
+            raise Error.new("Invalid Arrow IPC file header magic")
+          end
+          unless raw[raw.size - 6, 6] == FILE_MAGIC
+            raise Error.new("Invalid Arrow IPC file trailing magic")
+          end
+          footer_len = IO::ByteFormat::LittleEndian.decode(Int32, raw[raw.size - 10, 4])
+          if footer_len <= 0 || footer_len.to_i64 > file_size - 18_i64
+            raise Error.new("Invalid Arrow IPC footer length: #{footer_len}")
+          end
+          footer_bytes = raw[raw.size - 10 - footer_len, footer_len]
+          return MetadataCodec.parse_footer(footer_bytes)
+        end
+
         io.seek(0, IO::Seek::End)
         file_size = io.pos.to_i64
         if file_size < 18_i64
@@ -2623,17 +3802,17 @@ module Arrow
         end
 
         io.seek(0, IO::Seek::Set)
-        header = Bytes.new(8)
-        io.read_fully(header)
-        unless header[0, 6] == FILE_MAGIC
+        header = uninitialized UInt8[8]
+        io.read_fully(header.to_slice)
+        unless header.to_slice[0, 6] == FILE_MAGIC
           raise Error.new("Invalid Arrow IPC file header magic")
         end
 
         io.seek(file_size - 10_i64, IO::Seek::Set)
         footer_len = io.read_bytes(Int32, IO::ByteFormat::LittleEndian)
-        trailer = Bytes.new(6)
-        io.read_fully(trailer)
-        unless trailer == FILE_MAGIC
+        trailer = uninitialized UInt8[6]
+        io.read_fully(trailer.to_slice)
+        unless trailer.to_slice == FILE_MAGIC
           raise Error.new("Invalid Arrow IPC file trailing magic")
         end
 
