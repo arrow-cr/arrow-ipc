@@ -1,6 +1,7 @@
 require "arrow-array"
 require "arrow-select"
-require "./flatbuffers"
+require "arrow-file"
+require "flatbuffers"
 
 module Arrow
   # Official Apache Arrow IPC Stream Format & Arrow IPC File (Feather v2) Format
@@ -17,6 +18,8 @@ module Arrow
   #   `"ARROW1"` 6-byte trailing magic.
   module IPC
     extend self
+
+    alias FlatBuffers = ::FlatBuffers
 
     CONTINUATION_MARKER = 0xFFFFFFFF_u32
     EOS_MARKER          = Bytes[0xFF_u8, 0xFF_u8, 0xFF_u8, 0xFF_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8]
@@ -338,6 +341,8 @@ module Arrow
         dicts = parse_block_vector(tbl, 2)
         batches = parse_block_vector(tbl, 3)
         Footer.new(version, schema, dicts, batches)
+      rescue ex : ::FlatBuffers::Error
+        raise Error.new(ex.message, cause: ex)
       end
 
       def parse_schema(table : FlatBuffers::Table) : Arrow::Schema
@@ -350,6 +355,8 @@ module Arrow
         fields = field_tables.map { |ft| parse_field(ft) }
         metadata = parse_key_value_vector(table, 2)
         Arrow::Schema.new(fields, metadata)
+      rescue ex : ::FlatBuffers::Error
+        raise Error.new(ex.message, cause: ex)
       end
 
       def parse_record_batch_meta(
@@ -378,6 +385,8 @@ module Arrow
                   end
 
         {row_count, nodes, buffers}
+      rescue ex : ::FlatBuffers::Error
+        raise Error.new(ex.message, cause: ex)
       end
 
       def parse_variadic_buffer_counts(table : FlatBuffers::Table) : Array(Int64)
@@ -811,8 +820,16 @@ module Arrow
                        buf
                      end
 
-        msg_table = FlatBuffers::Table.root(meta_bytes)
-        body_len = msg_table.get_i64(3, 0_i64)
+        msg_table = begin
+          FlatBuffers::Table.root(meta_bytes)
+        rescue ex : ::FlatBuffers::Error
+          raise Error.new(ex.message, cause: ex)
+        end
+        body_len = begin
+          msg_table.get_i64(3, 0_i64)
+        rescue ex : ::FlatBuffers::Error
+          raise Error.new(ex.message, cause: ex)
+        end
         if body_len < 0_i64 || body_len > MAX_BODY_BYTES
           raise Error.new("Invalid Arrow IPC body length: #{body_len}")
         end
@@ -864,6 +881,8 @@ module Arrow
                    end
 
         FlatBuffers::Table.root(fb_bytes)
+      rescue ex : ::FlatBuffers::Error
+        raise Error.new(ex.message, cause: ex)
       end
 
       private enum SegmentKind : UInt8
@@ -2322,10 +2341,15 @@ module Arrow
             cols << decode_column(field.data_type, pointerof(cursor), body, pool)
           end
           Arrow::RecordBatch.new(schema, cols, row_count.to_i32, nil)
+        rescue ex : ::FlatBuffers::Error
+          cols.each(&.release)
+          raise Error.new(ex.message, cause: ex)
         rescue ex
           cols.each(&.release)
           raise ex
         end
+      rescue ex : ::FlatBuffers::Error
+        raise Error.new(ex.message, cause: ex)
       end
 
       # Stack-allocated zero-GC-allocation cursor reading FieldNodes, BufferMetas,
@@ -3775,44 +3799,19 @@ module Arrow
       end
 
       def self.read_footer(io : IO) : Footer
-        if io.is_a?(IO::Memory) && !io.writable?
-          raw = io.to_slice
-          file_size = raw.size.to_i64
-          if file_size < 18_i64
-            raise Error.new("Arrow IPC file too small (#{file_size} bytes)")
-          end
-          unless raw[0, 6] == FILE_MAGIC
-            raise Error.new("Invalid Arrow IPC file header magic")
-          end
-          unless raw[raw.size - 6, 6] == FILE_MAGIC
-            raise Error.new("Invalid Arrow IPC file trailing magic")
-          end
-          footer_len = IO::ByteFormat::LittleEndian.decode(Int32, raw[raw.size - 10, 4])
-          if footer_len <= 0 || footer_len.to_i64 > file_size - 18_i64
-            raise Error.new("Invalid Arrow IPC footer length: #{footer_len}")
-          end
-          footer_bytes = raw[raw.size - 10 - footer_len, footer_len]
-          return MetadataCodec.parse_footer(footer_bytes)
-        end
-
-        io.seek(0, IO::Seek::End)
-        file_size = io.pos.to_i64
+        file_size = Arrow::File::IOUtils.io_size(io)
         if file_size < 18_i64
           raise Error.new("Arrow IPC file too small (#{file_size} bytes)")
         end
 
-        io.seek(0, IO::Seek::Set)
-        header = uninitialized UInt8[8]
-        io.read_fully(header.to_slice)
-        unless header.to_slice[0, 6] == FILE_MAGIC
+        header = Arrow::File::IOUtils.read_range(io, 0_i64, 6)
+        unless header == FILE_MAGIC
           raise Error.new("Invalid Arrow IPC file header magic")
         end
 
-        io.seek(file_size - 10_i64, IO::Seek::Set)
-        footer_len = io.read_bytes(Int32, IO::ByteFormat::LittleEndian)
-        trailer = uninitialized UInt8[6]
-        io.read_fully(trailer.to_slice)
-        unless trailer.to_slice == FILE_MAGIC
+        trailer_bytes, _, _ = Arrow::File::IOUtils.read_tail(io, 10)
+        footer_len = IO::ByteFormat::LittleEndian.decode(Int32, trailer_bytes[0, 4])
+        unless trailer_bytes[4, 6] == FILE_MAGIC
           raise Error.new("Invalid Arrow IPC file trailing magic")
         end
 
@@ -3820,9 +3819,7 @@ module Arrow
           raise Error.new("Invalid Arrow IPC footer length: #{footer_len}")
         end
 
-        io.seek(file_size - 10_i64 - footer_len.to_i64, IO::Seek::Set)
-        footer_bytes = Bytes.new(footer_len)
-        io.read_fully(footer_bytes)
+        footer_bytes = Arrow::File::IOUtils.read_range(io, file_size - 10_i64 - footer_len.to_i64, footer_len)
         MetadataCodec.parse_footer(footer_bytes)
       end
 

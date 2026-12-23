@@ -15,6 +15,12 @@ dependencies:
   arrow-select:
     github: arrow-cr/arrow-select
     branch: main
+  arrow-file:
+    github: arrow-cr/arrow-file
+    branch: main
+  flatbuffers:
+    github: Qard/flatbuffers.cr
+    branch: main
 
 crystal: '>= 1.22.0'
 license: MIT
