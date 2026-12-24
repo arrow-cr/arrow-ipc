@@ -1,6 +1,5 @@
 name: arrow-ipc
-version: 0.1.0
-
+version: 1.0.0
 authors:
   - Stephen Belanger
 
@@ -21,6 +20,10 @@ dependencies:
   flatbuffers:
     github: Qard/flatbuffers.cr
     branch: main
+
+homepage: https://github.com/arrow-cr/arrow-ipc
+repository: https://github.com/arrow-cr/arrow-ipc
+documentation: https://arrow-cr.github.io/arrow-ipc
 
 crystal: '>= 1.22.0'
 license: MIT
