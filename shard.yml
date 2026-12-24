@@ -10,13 +10,13 @@ description: |
 dependencies:
   arrow-array:
     github: arrow-cr/arrow-array
-    branch: main
+    version: ~> 1.0.0
   arrow-select:
     github: arrow-cr/arrow-select
-    branch: main
+    version: ~> 1.0.0
   arrow-file:
     github: arrow-cr/arrow-file
-    branch: main
+    version: ~> 1.0.0
   flatbuffers:
     github: Qard/flatbuffers.cr
     branch: main

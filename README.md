@@ -23,7 +23,7 @@ Add this to your application's `shard.yml`:
 dependencies:
   arrow-ipc:
     github: arrow-cr/arrow-ipc
-    branch: main
+    version: ~> 1.0.0
 ```
 
 Then run `shards install`.
