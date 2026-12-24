@@ -5,7 +5,7 @@ require "flatbuffers"
 
 module Arrow
   # Official Apache Arrow IPC Stream Format & Arrow IPC File (Feather v2) Format
-  # encoder and decoder.
+  # encoder and decoder using `flatbuffers.cr`.
   #
   # Wire format compliance:
   # - **Stream format**: `0xFFFFFFFF` continuation marker + 4-byte LE padded metadata
@@ -16,6 +16,26 @@ module Arrow
   #   encapsulated stream messages + EOS marker + Flatbuffers `Footer` (version `V5`,
   #   `Schema`, `recordBatches` `Block` structs) + 4-byte LE footer length +
   #   `"ARROW1"` 6-byte trailing magic.
+  #
+  # ```
+  # require "arrow-ipc"
+  #
+  # schema = Arrow::Schema.new([Arrow::Field.new("x", Arrow::DataType.int64)])
+  # col = Arrow::Int64Array.from_values([10_i64, 20_i64, 30_i64])
+  # batch = Arrow::RecordBatch.new(schema, [col] of Arrow::ColumnArray)
+  # begin
+  #   bytes = Arrow::IPC.encode_stream(schema, [batch])
+  #   decoded_schema, decoded_batches = Arrow::IPC.decode_stream(bytes)
+  #   begin
+  #     puts decoded_schema.fields[0].name # => "x"
+  #     puts decoded_batches[0].row_count  # => 3
+  #   ensure
+  #     decoded_batches.each(&.release)
+  #   end
+  # ensure
+  #   batch.release
+  # end
+  # ```
   module IPC
     extend self
 
@@ -85,7 +105,10 @@ module Arrow
     # writable slice so `Arrow::IPC::WireCodec` can encode directly into them with
     # zero intermediate copies.
     module DirectWritableBuffer
+      # Returns a contiguous writable byte slice with at least `min_bytes` available.
       abstract def writable_slice(min_bytes : Int32) : Bytes
+
+      # Advances the buffer's written length by `n` bytes after writing into `#writable_slice`.
       abstract def advance(n : Int32) : Nil
     end
 
@@ -133,6 +156,7 @@ module Arrow
       end
     end
 
+    # Rounds `n` up to the next 8-byte boundary as required by Arrow IPC alignment.
     @[AlwaysInline]
     def align8(n : Int64) : Int64
       (n + 7_i64) & ~7_i64
@@ -3520,6 +3544,14 @@ module Arrow
     end
 
     # Streaming writer for the official Apache Arrow IPC Stream format.
+    #
+    # ```
+    # io = IO::Memory.new
+    # writer = Arrow::IPC::StreamWriter.new(io, schema)
+    # writer.write_schema
+    # writer.write_batch(batch)
+    # writer.finish
+    # ```
     class StreamWriter
       getter io : IO
       getter schema : Arrow::Schema?
@@ -3535,6 +3567,7 @@ module Arrow
       )
       end
 
+      # Writes the initial encapsulated Arrow IPC `Schema` message if not yet written.
       def write_schema(schema : Arrow::Schema? = @schema) : Nil
         raise Error.new("StreamWriter already finished") if @finished
         target = schema || raise Error.new("StreamWriter requires a schema")
@@ -3546,6 +3579,7 @@ module Arrow
         @schema_written = true
       end
 
+      # Writes an encapsulated `RecordBatch` message, automatically writing the schema first if needed.
       def write_batch(
         batch : Arrow::RecordBatch,
         pool : Arrow::MemoryPool = @pool,
@@ -3555,6 +3589,7 @@ module Arrow
         WireCodec.write_record_batch(@io, batch, pool)
       end
 
+      # Writes the Arrow IPC end-of-stream (`0xFFFFFFFF 0x00000000`) marker and marks the writer finished.
       def finish : Nil
         return if @finished
         write_schema if !@schema_written && @schema
@@ -3562,6 +3597,7 @@ module Arrow
         @finished = true
       end
 
+      # Encodes `schema` and `batches` directly into an exact-sized Arrow IPC Stream byte buffer.
       def self.encode_stream(
         schema : Arrow::Schema,
         batches : Array(Arrow::RecordBatch),
@@ -3570,6 +3606,8 @@ module Arrow
         WireCodec.encode_stream_exact(schema, batches, pool)
       end
 
+      # Drains an `Arrow::BatchStream` into `io` in Arrow IPC Stream format, releasing
+      # each batch after writing and returning the total number of rows written.
       def self.write_stream(
         stream : Arrow::BatchStream,
         io : IO,
@@ -3594,6 +3632,18 @@ module Arrow
     end
 
     # Streaming reader for the official Apache Arrow IPC Stream format.
+    #
+    # ```
+    # reader = Arrow::IPC::StreamReader.new(io)
+    # schema = reader.read_schema
+    # while batch = reader.read_batch
+    #   begin
+    #     puts batch.row_count
+    #   ensure
+    #     batch.release
+    #   end
+    # end
+    # ```
     class StreamReader
       getter io : IO
       getter schema : Arrow::Schema?
@@ -3601,6 +3651,7 @@ module Arrow
       def initialize(@io : IO)
       end
 
+      # Reads and caches the leading Arrow IPC `Schema` message from the stream.
       def read_schema : Arrow::Schema
         if existing = @schema
           return existing
@@ -3621,6 +3672,8 @@ module Arrow
         parsed
       end
 
+      # Reads the next `RecordBatch` from the stream, or returns `nil` at EOS/EOF.
+      # Caller owns the returned batch and must call `#release`.
       def read_batch(pool : Arrow::MemoryPool = Arrow::MemoryPool.default) : Arrow::RecordBatch?
         schema = @schema || read_schema
         res = WireCodec.read_encapsulated_message(@io)
@@ -3636,6 +3689,7 @@ module Arrow
         WireCodec.decode_record_batch(rb_tbl, body, schema, pool)
       end
 
+      # Decodes a complete Arrow IPC Stream byte slice into `{Schema, Array(RecordBatch)}`.
       def self.decode_stream(
         bytes : Bytes,
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
@@ -3657,6 +3711,13 @@ module Arrow
     end
 
     # Writer for the official Apache Arrow IPC File (Feather v2, `.arrow`/`.feather`) format.
+    #
+    # ```
+    # io = IO::Memory.new
+    # writer = Arrow::IPC::FileWriter.new(io, schema)
+    # writer.write_batch(batch)
+    # writer.finish
+    # ```
     class FileWriter
       getter io : IO
       getter schema : Arrow::Schema?
@@ -3675,6 +3736,7 @@ module Arrow
         @blocks = [] of Block
       end
 
+      # Writes the `"ARROW1\0\0"` file header magic and initial `Schema` message.
       def write_schema(schema : Arrow::Schema? = @schema) : Nil
         raise Error.new("FileWriter already finished") if @finished
         target = schema || raise Error.new("FileWriter requires a schema")
@@ -3690,6 +3752,7 @@ module Arrow
         @header_written = true
       end
 
+      # Writes a `RecordBatch` block and records its `Block` offset/size for the file footer.
       def write_batch(
         batch : Arrow::RecordBatch,
         pool : Arrow::MemoryPool = @pool,
@@ -3706,6 +3769,7 @@ module Arrow
         block
       end
 
+      # Writes the EOS marker, FlatBuffers `Footer`, 4-byte footer length, and trailing `"ARROW1"` magic.
       def finish : Nil
         return if @finished
         write_schema unless @header_written
@@ -3722,6 +3786,7 @@ module Arrow
         @finished = true
       end
 
+      # Writes `schema` and all `batches` as a complete Arrow IPC File (Feather v2) to `io`.
       def self.write_file(
         io : IO,
         schema : Arrow::Schema,
@@ -3738,6 +3803,8 @@ module Arrow
         writer.finish
       end
 
+      # Streams batches from `stream` into a complete Arrow IPC File in `io`, releasing
+      # each batch after writing and returning the total number of rows written.
       def self.write_stream(
         stream : Arrow::BatchStream,
         io : IO,
@@ -3762,6 +3829,17 @@ module Arrow
     end
 
     # Random-access reader for the official Apache Arrow IPC File (Feather v2) format.
+    #
+    # ```
+    # reader = Arrow::IPC::FileReader.new(io)
+    # puts reader.schema
+    # batch = reader.read_batch(0)
+    # begin
+    #   puts batch.row_count
+    # ensure
+    #   batch.release
+    # end
+    # ```
     class FileReader
       getter io : IO
       getter footer : Footer
@@ -3770,14 +3848,17 @@ module Arrow
         @footer = FileReader.read_footer(@io)
       end
 
+      # Returns the `Arrow::Schema` stored in the file footer.
       def schema : Arrow::Schema
         @footer.schema
       end
 
+      # Returns the number of `RecordBatch` blocks in the file.
       def num_record_batches : Int32
         @footer.record_batches.size
       end
 
+      # Random-access reads the `RecordBatch` at `index`. Caller must call `#release`.
       def read_batch(
         index : Int32,
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
@@ -3785,6 +3866,7 @@ module Arrow
         FileReader.read_batch_at(@io, @footer, index, pool)
       end
 
+      # Reads every `RecordBatch` in the file. Caller must call `#release` on each.
       def read_all(pool : Arrow::MemoryPool = Arrow::MemoryPool.default) : Array(Arrow::RecordBatch)
         batches = Array(Arrow::RecordBatch).new(num_record_batches)
         begin
@@ -3798,6 +3880,7 @@ module Arrow
         end
       end
 
+      # Validates header/footer magic and parses the FlatBuffers `Footer` from seekable `io`.
       def self.read_footer(io : IO) : Footer
         file_size = Arrow::File::IOUtils.io_size(io)
         if file_size < 18_i64
@@ -3823,6 +3906,7 @@ module Arrow
         MetadataCodec.parse_footer(footer_bytes)
       end
 
+      # Seeks to block `index` in `footer` and decodes its `RecordBatch` from `io`.
       def self.read_batch_at(
         io : IO,
         footer : Footer,
@@ -3850,6 +3934,7 @@ module Arrow
         WireCodec.decode_record_batch(rb_tbl, body, footer.schema, pool)
       end
 
+      # Reads an entire Arrow IPC File from `io`, returning `{Schema, Array(RecordBatch)}`.
       def self.read_file(
         io : IO,
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,

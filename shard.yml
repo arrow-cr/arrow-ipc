@@ -6,7 +6,7 @@ authors:
 
 description: |
   Pure-Crystal Apache Arrow IPC Stream and File (Feather v2) encoder/decoder
-  with built-in FlatBuffers codec (`Arrow::IPC`).
+  using flatbuffers.cr (`Arrow::IPC`).
 
 dependencies:
   arrow-array:

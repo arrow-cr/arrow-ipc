@@ -92,6 +92,26 @@ module Arrow
 
     # Uniform `Arrow::File::Format` implementation for Apache Arrow IPC File
     # (Feather v2: `.arrow`, `.ipc`, `.feather`) files.
+    #
+    # ```
+    # format = Arrow::IPC::Format.new
+    # io = IO::Memory.new
+    # format.write_batches(io, schema, [batch])
+    #
+    # io.rewind
+    # meta = format.read_metadata(io)
+    # puts meta.row_count
+    #
+    # io.rewind
+    # stream = format.open_stream(io, Arrow::File::ReadOptions.new(projection: [0], limit: 100_i64))
+    # begin
+    #   stream.each_batch do |b|
+    #     b.release
+    #   end
+    # ensure
+    #   stream.close
+    # end
+    # ```
     class Format
       include Arrow::File::Format
 
