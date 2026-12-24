@@ -3,6 +3,7 @@ require "arrow-select"
 require "arrow-file"
 require "flatbuffers"
 
+# Apache Arrow columnar data platform for Crystal.
 module Arrow
   # Official Apache Arrow IPC Stream Format & Arrow IPC File (Feather v2) Format
   # encoder and decoder using `flatbuffers.cr`.
@@ -39,67 +40,106 @@ module Arrow
   module IPC
     extend self
 
+    # :nodoc:
     alias FlatBuffers = ::FlatBuffers
 
+    # Arrow IPC v5 encapsulated message continuation marker (`0xFFFFFFFF`).
     CONTINUATION_MARKER = 0xFFFFFFFF_u32
-    EOS_MARKER          = Bytes[0xFF_u8, 0xFF_u8, 0xFF_u8, 0xFF_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8]
-    FILE_MAGIC          = Bytes[0x41_u8, 0x52_u8, 0x52_u8, 0x4F_u8, 0x57_u8, 0x31_u8]
-    FILE_HEADER_MAGIC   = Bytes[0x41_u8, 0x52_u8, 0x52_u8, 0x4F_u8, 0x57_u8, 0x31_u8, 0x00_u8, 0x00_u8]
-    ZERO_PADDING_8      = Bytes[0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8]
+    # Arrow IPC end-of-stream marker (`0xFFFFFFFF` followed by 4 zero bytes).
+    EOS_MARKER = Bytes[0xFF_u8, 0xFF_u8, 0xFF_u8, 0xFF_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8]
+    # Six-byte Arrow IPC file trailing magic bytes (`"ARROW1"`).
+    FILE_MAGIC = Bytes[0x41_u8, 0x52_u8, 0x52_u8, 0x4F_u8, 0x57_u8, 0x31_u8]
+    # Eight-byte Arrow IPC file header magic (`"ARROW1\0\0"`).
+    FILE_HEADER_MAGIC = Bytes[0x41_u8, 0x52_u8, 0x52_u8, 0x4F_u8, 0x57_u8, 0x31_u8, 0x00_u8, 0x00_u8]
+    # Eight zero bytes used to pad buffers and metadata to 8-byte alignment.
+    ZERO_PADDING_8 = Bytes[0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8]
 
-    # Arrow Schema.fbs MetadataVersion
+    # Arrow `Schema.fbs` `MetadataVersion::V1` (`0`).
     METADATA_VERSION_V1 = 0_i16
+    # Arrow `Schema.fbs` `MetadataVersion::V2` (`1`).
     METADATA_VERSION_V2 = 1_i16
+    # Arrow `Schema.fbs` `MetadataVersion::V3` (`2`).
     METADATA_VERSION_V3 = 2_i16
+    # Arrow `Schema.fbs` `MetadataVersion::V4` (`3`).
     METADATA_VERSION_V4 = 3_i16
+    # Arrow `Schema.fbs` `MetadataVersion::V5` (`4`).
     METADATA_VERSION_V5 = 4_i16
 
-    # Arrow Schema.fbs Endianness
+    # Arrow `Schema.fbs` `Endianness::Little` (`0`).
     ENDIANNESS_LITTLE = 0_i16
-    ENDIANNESS_BIG    = 1_i16
+    # Arrow `Schema.fbs` `Endianness::Big` (`1`).
+    ENDIANNESS_BIG = 1_i16
 
-    # Arrow Schema.fbs Precision
-    PRECISION_HALF   = 0_i16
+    # Arrow `Schema.fbs` `Precision::HALF` (`0`, 16-bit float).
+    PRECISION_HALF = 0_i16
+    # Arrow `Schema.fbs` `Precision::SINGLE` (`1`, 32-bit float).
     PRECISION_SINGLE = 1_i16
+    # Arrow `Schema.fbs` `Precision::DOUBLE` (`2`, 64-bit float).
     PRECISION_DOUBLE = 2_i16
 
-    # Arrow Schema.fbs DateUnit
-    DATE_UNIT_DAY         = 0_i16
+    # Arrow `Schema.fbs` `DateUnit::DAY` (`0`, days since UNIX epoch).
+    DATE_UNIT_DAY = 0_i16
+    # Arrow `Schema.fbs` `DateUnit::MILLISECOND` (`1`, milliseconds since UNIX epoch).
     DATE_UNIT_MILLISECOND = 1_i16
 
-    # Arrow Schema.fbs TimeUnit
-    TIME_UNIT_SECOND      = 0_i16
+    # Arrow `Schema.fbs` `TimeUnit::SECOND` (`0`).
+    TIME_UNIT_SECOND = 0_i16
+    # Arrow `Schema.fbs` `TimeUnit::MILLISECOND` (`1`).
     TIME_UNIT_MILLISECOND = 1_i16
+    # Arrow `Schema.fbs` `TimeUnit::MICROSECOND` (`2`).
     TIME_UNIT_MICROSECOND = 2_i16
-    TIME_UNIT_NANOSECOND  = 3_i16
+    # Arrow `Schema.fbs` `TimeUnit::NANOSECOND` (`3`).
+    TIME_UNIT_NANOSECOND = 3_i16
 
-    # Arrow Schema.fbs Type union discriminators
-    ARROW_TYPE_NONE           =  0_u8
-    ARROW_TYPE_NULL           =  1_u8
-    ARROW_TYPE_INT            =  2_u8
-    ARROW_TYPE_FLOATING_POINT =  3_u8
-    ARROW_TYPE_BINARY         =  4_u8
-    ARROW_TYPE_UTF8           =  5_u8
-    ARROW_TYPE_BOOL           =  6_u8
-    ARROW_TYPE_DECIMAL        =  7_u8
-    ARROW_TYPE_DATE           =  8_u8
-    ARROW_TYPE_TIME           =  9_u8
-    ARROW_TYPE_TIMESTAMP      = 10_u8
-    ARROW_TYPE_INTERVAL       = 11_u8
-    ARROW_TYPE_LIST           = 12_u8
-    ARROW_TYPE_STRUCT         = 13_u8
-    ARROW_TYPE_MAP            = 17_u8
-    ARROW_TYPE_DURATION       = 18_u8
-    ARROW_TYPE_LARGE_BINARY   = 19_u8
-    ARROW_TYPE_LARGE_UTF8     = 20_u8
-    ARROW_TYPE_BINARY_VIEW    = 23_u8
-    ARROW_TYPE_UTF8_VIEW      = 24_u8
+    # Arrow `Schema.fbs` `Type::NONE` union discriminator (`0`).
+    ARROW_TYPE_NONE = 0_u8
+    # Arrow `Schema.fbs` `Type::Null` union discriminator (`1`).
+    ARROW_TYPE_NULL = 1_u8
+    # Arrow `Schema.fbs` `Type::Int` union discriminator (`2`).
+    ARROW_TYPE_INT = 2_u8
+    # Arrow `Schema.fbs` `Type::FloatingPoint` union discriminator (`3`).
+    ARROW_TYPE_FLOATING_POINT = 3_u8
+    # Arrow `Schema.fbs` `Type::Binary` union discriminator (`4`).
+    ARROW_TYPE_BINARY = 4_u8
+    # Arrow `Schema.fbs` `Type::Utf8` union discriminator (`5`).
+    ARROW_TYPE_UTF8 = 5_u8
+    # Arrow `Schema.fbs` `Type::Bool` union discriminator (`6`).
+    ARROW_TYPE_BOOL = 6_u8
+    # Arrow `Schema.fbs` `Type::Decimal` union discriminator (`7`).
+    ARROW_TYPE_DECIMAL = 7_u8
+    # Arrow `Schema.fbs` `Type::Date` union discriminator (`8`).
+    ARROW_TYPE_DATE = 8_u8
+    # Arrow `Schema.fbs` `Type::Time` union discriminator (`9`).
+    ARROW_TYPE_TIME = 9_u8
+    # Arrow `Schema.fbs` `Type::Timestamp` union discriminator (`10`).
+    ARROW_TYPE_TIMESTAMP = 10_u8
+    # Arrow `Schema.fbs` `Type::Interval` union discriminator (`11`).
+    ARROW_TYPE_INTERVAL = 11_u8
+    # Arrow `Schema.fbs` `Type::List` union discriminator (`12`).
+    ARROW_TYPE_LIST = 12_u8
+    # Arrow `Schema.fbs` `Type::Struct_` union discriminator (`13`).
+    ARROW_TYPE_STRUCT = 13_u8
+    # Arrow `Schema.fbs` `Type::Map` union discriminator (`17`).
+    ARROW_TYPE_MAP = 17_u8
+    # Arrow `Schema.fbs` `Type::Duration` union discriminator (`18`).
+    ARROW_TYPE_DURATION = 18_u8
+    # Arrow `Schema.fbs` `Type::LargeBinary` union discriminator (`19`).
+    ARROW_TYPE_LARGE_BINARY = 19_u8
+    # Arrow `Schema.fbs` `Type::LargeUtf8` union discriminator (`20`).
+    ARROW_TYPE_LARGE_UTF8 = 20_u8
+    # Arrow `Schema.fbs` `Type::BinaryView` union discriminator (`23`).
+    ARROW_TYPE_BINARY_VIEW = 23_u8
+    # Arrow `Schema.fbs` `Type::Utf8View` union discriminator (`24`).
+    ARROW_TYPE_UTF8_VIEW = 24_u8
 
-    # Arrow Message.fbs MessageHeader union discriminators
-    MESSAGE_HEADER_NONE             = 0_u8
-    MESSAGE_HEADER_SCHEMA           = 1_u8
+    # Arrow `Message.fbs` `MessageHeader::NONE` union discriminator (`0`).
+    MESSAGE_HEADER_NONE = 0_u8
+    # Arrow `Message.fbs` `MessageHeader::Schema` union discriminator (`1`).
+    MESSAGE_HEADER_SCHEMA = 1_u8
+    # Arrow `Message.fbs` `MessageHeader::DictionaryBatch` union discriminator (`2`).
     MESSAGE_HEADER_DICTIONARY_BATCH = 2_u8
-    MESSAGE_HEADER_RECORD_BATCH     = 3_u8
+    # Arrow `Message.fbs` `MessageHeader::RecordBatch` union discriminator (`3`).
+    MESSAGE_HEADER_RECORD_BATCH = 3_u8
 
     # Optional mixin for off-GC or growable byte buffers that expose a contiguous
     # writable slice so `Arrow::IPC::WireCodec` can encode directly into them with
@@ -112,41 +152,83 @@ module Arrow
       abstract def advance(n : Int32) : Nil
     end
 
-    # Arrow `FieldNode` struct (16 bytes, align 8).
+    # Arrow `FieldNode` struct (16 bytes, align 8) describing a column array's
+    # element count and null count inside a `RecordBatch` Flatbuffer.
+    #
+    # ```
+    # node = Arrow::IPC::FieldNode.new(length: 100_i64, null_count: 2_i64)
+    # node.length     # => 100
+    # node.null_count # => 2
+    # ```
     struct FieldNode
+      # Number of logical elements (values) in the array.
       getter length : Int64
+      # Number of null values in the array.
       getter null_count : Int64
 
+      # Creates a `FieldNode` with the given `length` and `null_count`.
       def initialize(@length : Int64, @null_count : Int64)
       end
     end
 
-    # Arrow `Buffer` struct (16 bytes, align 8).
+    # Arrow `Buffer` struct (16 bytes, align 8) locating a single data buffer
+    # relative to the start of a `RecordBatch` message body.
+    #
+    # ```
+    # buf = Arrow::IPC::BufferMeta.new(offset: 0_i64, length: 64_i64)
+    # buf.offset # => 0
+    # buf.length # => 64
+    # ```
     struct BufferMeta
+      # Relative byte offset from the start of the message body.
       getter offset : Int64
+      # Unpadded byte length of the buffer data.
       getter length : Int64
 
+      # Creates a `BufferMeta` with the given body-relative `offset` and `length`.
       def initialize(@offset : Int64, @length : Int64)
       end
     end
 
-    # Arrow File.fbs `Block` struct (24 bytes, align 8).
+    # Arrow `File.fbs` `Block` struct (24 bytes, align 8) recording the file
+    # position and lengths of an encapsulated message in an Arrow IPC File.
+    #
+    # ```
+    # block = Arrow::IPC::Block.new(offset: 256_i64, metadata_length: 128, body_length: 512_i64)
+    # block.offset # => 256
+    # ```
     struct Block
+      # Byte offset of the encapsulated message from the start of the file.
       getter offset : Int64
+      # Byte length of the encapsulated message header (including prefix and padding).
       getter metadata_length : Int32
+      # Byte length of the 8-byte-aligned message body.
       getter body_length : Int64
 
+      # Creates a `Block` entry with the given file `offset`, `metadata_length`, and `body_length`.
       def initialize(@offset : Int64, @metadata_length : Int32, @body_length : Int64)
       end
     end
 
-    # Decoded Arrow IPC File `Footer`.
+    # Decoded Arrow IPC File `Footer` containing the file format version,
+    # `Arrow::Schema`, dictionary blocks, and record batch blocks.
+    #
+    # ```
+    # footer = Arrow::IPC::FileReader.read_footer(io)
+    # puts footer.version
+    # puts footer.record_batches.size
+    # ```
     struct Footer
+      # Arrow IPC `MetadataVersion` integer (e.g. `METADATA_VERSION_V5`).
       getter version : Int16
+      # Schema shared by all record batches in the file.
       getter schema : Arrow::Schema
+      # Dictionary batch block descriptors stored in the file.
       getter dictionaries : Array(Block)
+      # Record batch block descriptors stored in the file.
       getter record_batches : Array(Block)
 
+      # Creates a `Footer` with the given `version`, `schema`, `dictionaries`, and `record_batches`.
       def initialize(
         @version : Int16,
         @schema : Arrow::Schema,
@@ -253,9 +335,15 @@ module Arrow
     end
 
     # Flatbuffers metadata encoder/decoder for Arrow `Schema`, `Message`, `RecordBatch`, and `Footer`.
+    #
+    # ```
+    # fb = Arrow::IPC::MetadataCodec.encode_schema_message(schema)
+    # decoded = Arrow::IPC.decode_schema_message(fb)
+    # ```
     module MetadataCodec
       extend self
 
+      # Encodes `schema` into a raw Flatbuffer `Message(Schema)` byte slice.
       def encode_schema_message(schema : Arrow::Schema) : Bytes
         fb = FlatBuffers::Builder.new(256)
         schema_off = build_schema(fb, schema)
@@ -269,6 +357,8 @@ module Arrow
         fb.finish(msg_off)
       end
 
+      # Encodes a `Message(RecordBatch)` Flatbuffer from `row_count`, `nodes`,
+      # `buffers`, and total padded `body_length`.
       def encode_record_batch_message(
         row_count : Int64,
         nodes : Array(FieldNode),
@@ -336,6 +426,8 @@ module Arrow
         fb.end_object
       end
 
+      # Encodes an Arrow IPC File `Footer` Flatbuffer containing `schema`,
+      # `dictionaries`, and `record_batches`.
       def encode_footer(
         schema : Arrow::Schema,
         dictionaries : Array(Block),
@@ -357,6 +449,7 @@ module Arrow
         fb.finish(footer_off)
       end
 
+      # Decodes an Arrow IPC File `Footer` from raw Flatbuffer `bytes`.
       def parse_footer(bytes : Bytes) : Footer
         tbl = FlatBuffers::Table.root(bytes)
         version = tbl.get_i16(0, 0_i16)
@@ -369,6 +462,7 @@ module Arrow
         raise Error.new(ex.message, cause: ex)
       end
 
+      # Decodes an `Arrow::Schema` from a Flatbuffer `Schema` `table`.
       def parse_schema(table : FlatBuffers::Table) : Arrow::Schema
         endianness = table.get_i16(0, ENDIANNESS_LITTLE)
         unless endianness == ENDIANNESS_LITTLE
@@ -383,6 +477,7 @@ module Arrow
         raise Error.new(ex.message, cause: ex)
       end
 
+      # Parses a Flatbuffer `RecordBatch` `table` into `{row_count, nodes, buffers}`.
       def parse_record_batch_meta(
         table : FlatBuffers::Table,
       ) : {Int64, Array(FieldNode), Array(BufferMeta)}
@@ -413,6 +508,8 @@ module Arrow
         raise Error.new(ex.message, cause: ex)
       end
 
+      # Parses the optional `variadicBufferCounts` vector (used by `BinaryView`
+      # and `Utf8View` columns) from a Flatbuffer `RecordBatch` `table`.
       def parse_variadic_buffer_counts(table : FlatBuffers::Table) : Array(Int64)
         if info = table.vector_info(4, elem_size: 8)
           data_pos, len = info
@@ -798,15 +895,18 @@ module Arrow
         {8 + padded_fb_len, body_length}
       end
 
+      # Writes the 8-byte Arrow IPC end-of-stream (`EOS_MARKER`) sentinel to `io`.
       def write_eos(io : IO) : Nil
         io.write(EOS_MARKER)
       end
 
+      # Maximum permitted byte length of a single IPC Flatbuffer metadata header (64 MiB).
+      MAX_METADATA_BYTES = 64 * 1024 * 1024
+      # Maximum permitted byte length of a single IPC message body (512 MiB).
+      MAX_BODY_BYTES = 512_i64 * 1024 * 1024
+
       # Reads the next encapsulated message from `io`, returning `{Message Table, body Bytes}`
       # or `nil` on clean EOS / EOF.
-      MAX_METADATA_BYTES = 64 * 1024 * 1024
-      MAX_BODY_BYTES     = 512_i64 * 1024 * 1024
-
       def read_encapsulated_message(io : IO) : {FlatBuffers::Table, Bytes}?
         first_buf = uninitialized UInt8[4]
         bytes_read = read_up_to_4(io, first_buf.to_slice)
@@ -3553,13 +3653,17 @@ module Arrow
     # writer.finish
     # ```
     class StreamWriter
+      # Destination `IO` receiving the Arrow IPC Stream bytes.
       getter io : IO
+      # Schema written at the head of the stream, or `nil` until provided.
       getter schema : Arrow::Schema?
+      # Returns `true` after `#finish` has written the EOS marker.
       getter? finished : Bool = false
 
       @pool : Arrow::MemoryPool
       @schema_written : Bool = false
 
+      # Creates a streaming writer targeting `io` with optional initial `schema` and `pool`.
       def initialize(
         @io : IO,
         @schema : Arrow::Schema? = nil,
@@ -3645,9 +3749,12 @@ module Arrow
     # end
     # ```
     class StreamReader
+      # Source `IO` containing the Arrow IPC Stream.
       getter io : IO
+      # Cached `Arrow::Schema` parsed by `#read_schema`, or `nil` before reading.
       getter schema : Arrow::Schema?
 
+      # Creates a streaming reader over `io`.
       def initialize(@io : IO)
       end
 
@@ -3719,15 +3826,20 @@ module Arrow
     # writer.finish
     # ```
     class FileWriter
+      # Destination `IO` receiving the Arrow IPC File (Feather v2) bytes.
       getter io : IO
+      # Schema stored in the file header and footer, or `nil` until provided.
       getter schema : Arrow::Schema?
+      # `Block` descriptors accumulated for each written `RecordBatch`.
       getter blocks : Array(Block)
+      # Returns `true` after `#finish` has written the footer and trailing magic.
       getter? finished : Bool = false
 
       @pool : Arrow::MemoryPool
       @pos : Int64 = 0_i64
       @header_written : Bool = false
 
+      # Creates an Arrow IPC File writer targeting `io` with optional initial `schema` and `pool`.
       def initialize(
         @io : IO,
         @schema : Arrow::Schema? = nil,
@@ -3841,9 +3953,12 @@ module Arrow
     # end
     # ```
     class FileReader
+      # Seekable source `IO` containing the Arrow IPC File.
       getter io : IO
+      # Decoded `Footer` parsed from the end of the file.
       getter footer : Footer
 
+      # Opens an Arrow IPC File from seekable `io` and parses its footer.
       def initialize(@io : IO)
         @footer = FileReader.read_footer(@io)
       end

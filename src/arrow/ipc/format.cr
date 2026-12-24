@@ -4,27 +4,40 @@ require "./ipc"
 module Arrow
   module IPC
     # Parsed Arrow IPC File (Feather v2) metadata implementing `Arrow::File::Metadata`.
+    #
+    # ```
+    # meta = Arrow::IPC::Format.new.read_metadata(io)
+    # puts meta.row_count
+    # puts meta.record_batches.size
+    # ```
     struct FileMetadata
       include Arrow::File::Metadata
 
+      # Decoded Arrow IPC `Footer`.
       getter footer : Footer
+      # Total number of rows across all record batch blocks.
       getter row_count : Int64
 
+      # Creates a `FileMetadata` wrapper around `footer` and precomputed `row_count`.
       def initialize(@footer : Footer, @row_count : Int64)
       end
 
+      # Returns the `Arrow::Schema` from the file footer.
       def schema : Arrow::Schema
         @footer.schema
       end
 
+      # Returns the number of record batch blocks in the file.
       def row_group_count : Int32
         @footer.record_batches.size
       end
 
+      # Returns the Arrow IPC `MetadataVersion` recorded in the file footer.
       def version : Int16
         @footer.version
       end
 
+      # Returns the array of `Block` descriptors for all record batches in the file.
       def record_batches : Array(Block)
         @footer.record_batches
       end
@@ -32,9 +45,26 @@ module Arrow
 
     # Pull-based `Arrow::BatchStream` lazily reading an Apache Arrow IPC File
     # one record batch block at a time with optional column projection and metrics.
+    #
+    # ```
+    # footer = Arrow::IPC::FileReader.read_footer(io)
+    # stream = Arrow::IPC::FileBatchStream.new(io, footer, projection: [0])
+    # begin
+    #   while batch = stream.next_batch
+    #     begin
+    #       puts batch.row_count
+    #     ensure
+    #       batch.release
+    #     end
+    #   end
+    # ensure
+    #   stream.close
+    # end
+    # ```
     class FileBatchStream
       include Arrow::BatchStream
 
+      # Output `Arrow::Schema` (projected when a column projection is configured).
       getter schema : Arrow::Schema
 
       @io : IO
@@ -45,6 +75,8 @@ module Arrow
       @batch_idx : Int32 = 0
       @closed : Bool = false
 
+      # Creates a lazy batch stream over `io` using parsed `footer`, optional
+      # column `projection`, memory `pool`, and `metrics` collector.
       def initialize(
         @io : IO,
         @footer : Footer,
@@ -115,8 +147,10 @@ module Arrow
     class Format
       include Arrow::File::Format
 
+      # Memory pool used for allocating temporary write/read buffers.
       getter pool : Arrow::MemoryPool
 
+      # Creates an `Arrow::IPC::Format` using `pool`.
       def initialize(@pool : Arrow::MemoryPool = Arrow::MemoryPool.default)
       end
 
