@@ -2,6 +2,15 @@ require "arrow-array"
 require "arrow-select"
 require "arrow-file"
 require "flatbuffers"
+require "./options"
+require "./wire"
+require "./compression"
+require "./message"
+require "./views"
+require "./layouts"
+require "./byte_order"
+require "./projection"
+require "./codec"
 
 # Apache Arrow columnar data platform for Crystal.
 module Arrow
@@ -91,6 +100,13 @@ module Arrow
     # Arrow `Schema.fbs` `TimeUnit::NANOSECOND` (`3`).
     TIME_UNIT_NANOSECOND = 3_i16
 
+    # Arrow `Schema.fbs` `IntervalUnit::YEAR_MONTH` (`0`).
+    INTERVAL_UNIT_YEAR_MONTH = 0_i16
+    # Arrow `Schema.fbs` `IntervalUnit::DAY_TIME` (`1`).
+    INTERVAL_UNIT_DAY_TIME = 1_i16
+    # Arrow `Schema.fbs` `IntervalUnit::MONTH_DAY_NANO` (`2`).
+    INTERVAL_UNIT_MONTH_DAY_NANO = 2_i16
+
     # Arrow `Schema.fbs` `Type::NONE` union discriminator (`0`).
     ARROW_TYPE_NONE = 0_u8
     # Arrow `Schema.fbs` `Type::Null` union discriminator (`1`).
@@ -119,6 +135,12 @@ module Arrow
     ARROW_TYPE_LIST = 12_u8
     # Arrow `Schema.fbs` `Type::Struct_` union discriminator (`13`).
     ARROW_TYPE_STRUCT = 13_u8
+    # Arrow `Schema.fbs` `Type::Union` union discriminator (`14`).
+    ARROW_TYPE_UNION = 14_u8
+    # Arrow `Schema.fbs` `Type::FixedSizeBinary` union discriminator (`15`).
+    ARROW_TYPE_FIXED_SIZE_BINARY = 15_u8
+    # Arrow `Schema.fbs` `Type::FixedSizeList` union discriminator (`16`).
+    ARROW_TYPE_FIXED_SIZE_LIST = 16_u8
     # Arrow `Schema.fbs` `Type::Map` union discriminator (`17`).
     ARROW_TYPE_MAP = 17_u8
     # Arrow `Schema.fbs` `Type::Duration` union discriminator (`18`).
@@ -127,10 +149,23 @@ module Arrow
     ARROW_TYPE_LARGE_BINARY = 19_u8
     # Arrow `Schema.fbs` `Type::LargeUtf8` union discriminator (`20`).
     ARROW_TYPE_LARGE_UTF8 = 20_u8
+    # Arrow `Schema.fbs` `Type::LargeList` union discriminator (`21`).
+    ARROW_TYPE_LARGE_LIST = 21_u8
+    # Arrow `Schema.fbs` `Type::RunEndEncoded` union discriminator (`22`).
+    ARROW_TYPE_RUN_END_ENCODED = 22_u8
     # Arrow `Schema.fbs` `Type::BinaryView` union discriminator (`23`).
     ARROW_TYPE_BINARY_VIEW = 23_u8
     # Arrow `Schema.fbs` `Type::Utf8View` union discriminator (`24`).
     ARROW_TYPE_UTF8_VIEW = 24_u8
+    # Arrow `Schema.fbs` `Type::ListView` union discriminator (`25`).
+    ARROW_TYPE_LIST_VIEW = 25_u8
+    # Arrow `Schema.fbs` `Type::LargeListView` union discriminator (`26`).
+    ARROW_TYPE_LARGE_LIST_VIEW = 26_u8
+
+    # Arrow `Schema.fbs` `UnionMode::Sparse` (`0`).
+    UNION_MODE_SPARSE = 0_i16
+    # Arrow `Schema.fbs` `UnionMode::Dense` (`1`).
+    UNION_MODE_DENSE = 1_i16
 
     # Arrow `Message.fbs` `MessageHeader::NONE` union discriminator (`0`).
     MESSAGE_HEADER_NONE = 0_u8
@@ -238,6 +273,16 @@ module Arrow
       end
     end
 
+    # Re-raises the errors malformed FlatBuffers, lengths, or truncated input trigger
+    # as `Arrow::Error`. Other failures of the caller's `IO` pass through.
+    protected def wrap_decode_errors(&)
+      yield
+    rescue ex : IO::EOFError
+      raise Error.new("Truncated Arrow IPC data: #{ex.message}", cause: ex)
+    rescue ex : ::FlatBuffers::Error | IndexError | OverflowError | ArgumentError
+      raise Error.new("Malformed Arrow IPC data: #{ex.message}", cause: ex)
+    end
+
     # Rounds `n` up to the next 8-byte boundary as required by Arrow IPC alignment.
     @[AlwaysInline]
     def align8(n : Int64) : Int64
@@ -249,8 +294,9 @@ module Arrow
       schema : Arrow::Schema,
       batches : Array(Arrow::RecordBatch),
       pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
+      options : WriteOptions = WriteOptions.new,
     ) : Bytes
-      StreamWriter.encode_stream(schema, batches, pool)
+      StreamWriter.encode_stream(schema, batches, pool, options)
     end
 
     # Decodes an Apache Arrow IPC Stream byte buffer into `{Schema, Array(RecordBatch)}`.
@@ -268,30 +314,33 @@ module Arrow
     # Used for Arrow Flight `FlightInfo.schema`, Flight SQL
     # `ActionCreatePreparedStatementResult.{dataset_schema, parameter_schema}`,
     # and `CommandGetTables` `table_schema` column values.
-    def encode_schema_message(schema : Arrow::Schema) : Bytes
-      fb_bytes = MetadataCodec.encode_schema_message(schema)
-      padded_fb_len = align8(fb_bytes.size.to_i64).to_i32
-      buf = Bytes.new(8 + padded_fb_len, 0_u8)
-      IO::ByteFormat::LittleEndian.encode(CONTINUATION_MARKER, buf[0, 4])
-      IO::ByteFormat::LittleEndian.encode(padded_fb_len, buf[4, 4])
-      fb_bytes.copy_to(buf[8, fb_bytes.size]) if fb_bytes.size > 0
+    #
+    # By default describes dictionary-encoded fields as plain ones, to match
+    # `#encode_record_batch_parts`. Use `MessageEncoder` to keep them.
+    def encode_schema_message(schema : Arrow::Schema, options : WriteOptions = WriteOptions.new(dictionaries: false)) : Bytes
+      message = Message.new(:schema, encode_schema_flatbuffer(schema, options))
+      buf = Bytes.new(message.size.to_i32)
+      message.write_to(buf.to_unsafe)
       buf
     end
 
     # Encodes `schema` as a raw Flatbuffer `Message(Schema)` (without
     # continuation marker or length prefix), matching Arrow Flight
-    # `FlightData.data_header`.
-    def encode_schema_flatbuffer(schema : Arrow::Schema) : Bytes
-      MetadataCodec.encode_schema_message(schema)
+    # `FlightData.data_header`. Treats dictionaries like `#encode_schema_message`.
+    def encode_schema_flatbuffer(schema : Arrow::Schema, options : WriteOptions = WriteOptions.new(dictionaries: false)) : Bytes
+      MetadataCodec.encode_schema_message(schema, WireField.for_writing(schema, options))
     end
 
     # Encodes `batch` into `{raw_flatbuffer_message, aligned_data_body}`
     # matching Arrow Flight `FlightData.{data_header, data_body}`.
+    # Dictionary-encoded columns are written as plain ones; use `MessageEncoder` to
+    # keep them.
     def encode_record_batch_parts(
       batch : Arrow::RecordBatch,
       pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
+      compression : Compression = :none,
     ) : {Bytes, Bytes}
-      WireCodec.encode_record_batch_parts(batch, pool)
+      WireCodec.with_batch_message(batch, pool, compression) { |message| {message.header, message.body} }
     end
 
     # Decodes an Arrow IPC `Schema` from either:
@@ -299,30 +348,23 @@ module Arrow
     # - Encapsulated IPC v4 (`int32_le(len)` + Flatbuffer `Message(Schema)`)
     # - Raw Flatbuffer `Message(Schema)` (e.g. `FlightData.data_header`)
     def decode_schema_message(bytes : Bytes) : Arrow::Schema
-      msg_table = WireCodec.unwrap_message_table(bytes)
-      header_type = msg_table.get_u8(1, 0_u8)
-      unless header_type == MESSAGE_HEADER_SCHEMA
-        raise Error.new("Expected Arrow IPC Schema message (1), got header_type=#{header_type}")
-      end
-      schema_tbl = msg_table.get_table(2) || raise Error.new("Arrow IPC Schema message missing header table")
-      MetadataCodec.parse_schema(schema_tbl)
+      wrap_decode_errors { MetadataCodec.parse_schema_message(WireCodec.unwrap_message_table(bytes)) }
     end
 
     # Decodes a `RecordBatch` from Arrow Flight `FlightData.{data_header, data_body}`.
     # Accepts both raw Flatbuffer `Message(RecordBatch)` and encapsulated IPC framing.
+    # Raises `Arrow::Error` when `schema` came from `#decode_schema_message` and has
+    # dictionary-encoded fields, because their dictionary batches are not available here;
+    # use `MessageDecoder` for those.
     def decode_record_batch_parts(
       header_fb : Bytes,
       body : Bytes,
       schema : Arrow::Schema,
       pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
     ) : Arrow::RecordBatch
-      msg_table = WireCodec.unwrap_message_table(header_fb)
-      header_type = msg_table.get_u8(1, 0_u8)
-      unless header_type == MESSAGE_HEADER_RECORD_BATCH
-        raise Error.new("Expected Arrow IPC RecordBatch message (3), got header_type=#{header_type}")
+      wrap_decode_errors do
+        WireCodec.decode_record_batch_message(WireCodec.unwrap_message_table(header_fb), Body.new(body), schema, pool)
       end
-      rb_tbl = msg_table.get_table(2) || raise Error.new("Arrow IPC RecordBatch message missing header table")
-      WireCodec.decode_record_batch(rb_tbl, body, schema, pool)
     end
 
     # Inspects the `Message.header_type` discriminator from a raw or encapsulated
@@ -343,10 +385,16 @@ module Arrow
     module MetadataCodec
       extend self
 
-      # Encodes `schema` into a raw Flatbuffer `Message(Schema)` byte slice.
+      # Encodes `schema` into a raw Flatbuffer `Message(Schema)` byte slice, with
+      # dictionary-encoded fields described as plain ones.
       def encode_schema_message(schema : Arrow::Schema) : Bytes
+        encode_schema_message(schema, WireField.for_writing(schema, WriteOptions.new(dictionaries: false)))
+      end
+
+      # :nodoc:
+      def encode_schema_message(schema : Arrow::Schema, wires : Array(WireField)) : Bytes
         fb = FlatBuffers::Builder.new(256)
-        schema_off = build_schema(fb, schema)
+        schema_off = build_schema(fb, schema, wires)
 
         fb.start_object(5)
         fb.add_i16(0, METADATA_VERSION_V5, 0_i16)
@@ -370,19 +418,20 @@ module Arrow
         fb.finish(msg_off)
       end
 
-      # Encodes a `Message(RecordBatch)` Flatbuffer into a caller-supplied scratch buffer
-      # (transparently growing onto the heap if `scratch` is too small) and returns a
-      # zero-copy slice of the finished Flatbuffer.
-      def encode_record_batch_message_into(
-        scratch : Bytes,
+      # Encodes the `Message` for a record batch, or for the values of dictionary
+      # `dictionary_id` when given.
+      # :nodoc:
+      def encode_batch_message(
         row_count : Int64,
         nodes : Array(FieldNode),
         buffers : Array(BufferMeta),
         body_length : Int64,
+        compression : Compression,
+        dictionary_id : Int64? = nil,
+        delta : Bool = false,
       ) : Bytes
-        fb = FlatBuffers::Builder.new(scratch)
-        msg_off = build_record_batch_message(fb, row_count, nodes, buffers, body_length)
-        fb.finish_slice(msg_off)
+        fb = FlatBuffers::Builder.new(256 + nodes.size * 16 + buffers.size * 16)
+        fb.finish(build_record_batch_message(fb, row_count, nodes, buffers, body_length, compression, dictionary_id, delta))
       end
 
       private def build_record_batch_message(
@@ -391,6 +440,9 @@ module Arrow
         nodes : Array(FieldNode),
         buffers : Array(BufferMeta),
         body_length : Int64,
+        compression : Compression = :none,
+        dictionary_id : Int64? = nil,
+        delta : Bool = false,
       ) : UInt32
         # Build buffers vector (Buffer struct: 16 bytes, align 8)
         fb.start_vector(16, buffers.size, 8)
@@ -410,18 +462,38 @@ module Arrow
         end
         nodes_vec = fb.end_vector(nodes.size)
 
-        # RecordBatch table: slot 0=length, slot 1=nodes, slot 2=buffers
+        # BodyCompression table: slot 0=codec, slot 1=method (0: per buffer)
+        compression_off = 0_u32
+        unless compression.none?
+          fb.start_object(2)
+          fb.add_u8(0, 1_u8, 0_u8) if compression.zstd?
+          compression_off = fb.end_object
+        end
+
+        # RecordBatch table: slot 0=length, slot 1=nodes, slot 2=buffers, slot 3=compression
         fb.start_object(5)
         fb.add_i64(0, row_count, 0_i64)
         fb.add_uoffset(1, nodes_vec)
         fb.add_uoffset(2, buffers_vec)
-        rb_off = fb.end_object
+        fb.add_uoffset(3, compression_off) unless compression.none?
+        header_off = fb.end_object
+        header_type = MESSAGE_HEADER_RECORD_BATCH
+
+        if dictionary_id
+          # DictionaryBatch table: slot 0=id, slot 1=data, slot 2=isDelta
+          fb.start_object(3)
+          fb.add_i64(0, dictionary_id, 0_i64)
+          fb.add_uoffset(1, header_off)
+          fb.add_bool(2, delta, false)
+          header_off = fb.end_object
+          header_type = MESSAGE_HEADER_DICTIONARY_BATCH
+        end
 
         # Message table: slot 0=version, slot 1=header_type, slot 2=header, slot 3=bodyLength
         fb.start_object(5)
         fb.add_i16(0, METADATA_VERSION_V5, 0_i16)
-        fb.add_u8(1, MESSAGE_HEADER_RECORD_BATCH, 0_u8)
-        fb.add_uoffset(2, rb_off)
+        fb.add_u8(1, header_type, 0_u8)
+        fb.add_uoffset(2, header_off)
         fb.add_i64(3, body_length, 0_i64)
         fb.end_object
       end
@@ -432,9 +504,10 @@ module Arrow
         schema : Arrow::Schema,
         dictionaries : Array(Block),
         record_batches : Array(Block),
+        wires : Array(WireField) = WireField.for_writing(schema, WriteOptions.new(dictionaries: false)),
       ) : Bytes
         fb = FlatBuffers::Builder.new(512 + record_batches.size * 24)
-        schema_off = build_schema(fb, schema)
+        schema_off = build_schema(fb, schema, wires)
         dicts_vec = build_block_vector(fb, dictionaries)
         batches_vec = build_block_vector(fb, record_batches)
 
@@ -451,30 +524,97 @@ module Arrow
 
       # Decodes an Arrow IPC File `Footer` from raw Flatbuffer `bytes`.
       def parse_footer(bytes : Bytes) : Footer
+        IPC.wrap_decode_errors { parse_footer_table(bytes) }
+      end
+
+      # Returns the metadata version of a `Message` or `Footer`. Raises for versions
+      # before 4, whose buffers are laid out differently, and for ones not yet defined.
+      protected def checked_version(table : FlatBuffers::Table) : Int16
+        version = table.get_i16(0, METADATA_VERSION_V1)
+        return version if METADATA_VERSION_V4 <= version <= METADATA_VERSION_V5
+        raise UnsupportedError.new("Unsupported Arrow IPC metadata version V#{version.to_i32 + 1}")
+      end
+
+      # Returns the body codec of a message from Arrow 0.17, which named it in the custom
+      # metadata of the message instead of the record batch.
+      protected def legacy_codec(message : FlatBuffers::Table, version : Int16) : Int8?
+        return nil unless version == METADATA_VERSION_V4
+        message.get_table_vector(4).each do |entry|
+          next unless entry.get_string(0) == "ARROW:experimental_compression"
+          case name = entry.get_string(1).try(&.downcase)
+          when "lz4", "lz4_frame"      then return BodyDecompressor::LZ4_FRAME
+          when "zstd"                  then return BodyDecompressor::ZSTD
+          when nil, "", "uncompressed" then return nil
+          else                              raise UnsupportedError.new("Unsupported Arrow IPC body compression codec #{name.inspect}")
+          end
+        end
+        nil
+      end
+
+      private def parse_footer_table(bytes : Bytes) : Footer
         tbl = FlatBuffers::Table.root(bytes)
-        version = tbl.get_i16(0, 0_i16)
+        # Some files from before Arrow 1.0 leave the version out, so only their messages tell.
+        version = tbl.get_i16(0, METADATA_VERSION_V1)
+        checked_version(tbl) if version > METADATA_VERSION_V5
         schema_tbl = tbl.get_table(1) || raise Error.new("Arrow IPC Footer missing schema")
         schema = parse_schema(schema_tbl)
         dicts = parse_block_vector(tbl, 2)
         batches = parse_block_vector(tbl, 3)
         Footer.new(version, schema, dicts, batches)
-      rescue ex : ::FlatBuffers::Error
-        raise Error.new(ex.message, cause: ex)
+      end
+
+      # Decodes an `Arrow::Schema` from a Flatbuffer `Message(Schema)` `table`.
+      protected def parse_schema_message(table : FlatBuffers::Table) : Arrow::Schema
+        header_type = table.get_u8(1, 0_u8)
+        unless header_type == MESSAGE_HEADER_SCHEMA
+          raise Error.new("Expected Arrow IPC Schema message (1), got header_type=#{header_type}")
+        end
+        checked_version(table)
+        parse_schema(table.get_table(2) || raise Error.new("Arrow IPC Schema message missing header table"))
       end
 
       # Decodes an `Arrow::Schema` from a Flatbuffer `Schema` `table`.
+      #
+      # Dictionary-encoded fields get type `dictionary(int32, value_type)`. The result
+      # remembers the wire layout, so pass it unchanged when decoding record batches.
       def parse_schema(table : FlatBuffers::Table) : Arrow::Schema
-        endianness = table.get_i16(0, ENDIANNESS_LITTLE)
-        unless endianness == ENDIANNESS_LITTLE
-          raise UnsupportedError.new("Big-endian Arrow IPC streams are not supported")
+        IPC.wrap_decode_errors do
+          endianness = table.get_i16(0, ENDIANNESS_LITTLE)
+          unless endianness == ENDIANNESS_LITTLE || endianness == ENDIANNESS_BIG
+            raise UnsupportedError.new("Unsupported Arrow IPC endianness #{endianness}")
+          end
+
+          budget = ParseBudget.new(table.bytes.size)
+          wires = [] of WireField
+          fields = table.get_table_vector(1).map do |ft|
+            field, wire = parse_field(ft, budget, 0)
+            wires << wire
+            field
+          end
+          metadata = parse_key_value_vector(table, 2, budget)
+          WireSchema.new(fields, metadata, wires, budget.dictionaries, big_endian: endianness == ENDIANNESS_BIG)
+        end
+      end
+
+      # Deepest accepted nesting of schema fields.
+      MAX_FIELD_DEPTH = 64
+
+      # Caps the work spent expanding a schema. FlatBuffers may point at the same
+      # table many times, so a tiny hostile payload can describe a huge schema.
+      private class ParseBudget
+        getter dictionaries = {} of Int64 => {Arrow::DataType, WireField}
+        @remaining : Int64
+
+        # `payload_bytes` is the size of the FlatBuffer. A little sharing is legitimate.
+        def initialize(payload_bytes : Int32)
+          @remaining = 65_536_i64 + payload_bytes.to_i64 * 8
         end
 
-        field_tables = table.get_table_vector(1)
-        fields = field_tables.map { |ft| parse_field(ft) }
-        metadata = parse_key_value_vector(table, 2)
-        Arrow::Schema.new(fields, metadata)
-      rescue ex : ::FlatBuffers::Error
-        raise Error.new(ex.message, cause: ex)
+        def spend(bytes : Int32) : Nil
+          # No real field or metadata entry takes fewer than 16 bytes on the wire.
+          @remaining -= Math.max(bytes, 16)
+          raise Error.new("Arrow IPC schema is too large once expanded") if @remaining < 0
+        end
       end
 
       # Parses a Flatbuffer `RecordBatch` `table` into `{row_count, nodes, buffers}`.
@@ -504,8 +644,8 @@ module Arrow
                   end
 
         {row_count, nodes, buffers}
-      rescue ex : ::FlatBuffers::Error
-        raise Error.new(ex.message, cause: ex)
+      rescue ex : ::FlatBuffers::Error | IndexError
+        raise Error.new("Malformed Arrow IPC data: #{ex.message}", cause: ex)
       end
 
       # Parses the optional `variadicBufferCounts` vector (used by `BinaryView`
@@ -519,10 +659,12 @@ module Arrow
         else
           [] of Int64
         end
+      rescue ex : ::FlatBuffers::Error | IndexError
+        raise Error.new("Malformed Arrow IPC data: #{ex.message}", cause: ex)
       end
 
-      private def build_schema(fb : FlatBuffers::Builder, schema : Arrow::Schema) : UInt32
-        field_offsets = schema.fields.map { |f| build_field(fb, f) }
+      private def build_schema(fb : FlatBuffers::Builder, schema : Arrow::Schema, wires : Array(WireField)) : UInt32
+        field_offsets = schema.fields.map_with_index { |f, i| build_field(fb, f, wires[i]) }
         fields_vec = fb.create_offset_vector(field_offsets)
         meta_vec = build_key_value_vector(fb, schema.metadata)
 
@@ -533,44 +675,31 @@ module Arrow
         fb.end_object
       end
 
-      private def build_field(fb : FlatBuffers::Builder, field : Arrow::Field) : UInt32
-        dt = field.data_type
-        if dt.kind.dictionary?
-          # Unpack Dictionary<index, value> to its logical value type on the wire so
-          # stateless single-message Flight/IPC consumers need no DictionaryBatch preamble.
-          dt = dt.dict_value_type
-        end
+      # `wire` says whether a dictionary type is kept. Otherwise it is written as its
+      # value type, so that consumers need no DictionaryBatch preamble.
+      private def build_field(fb : FlatBuffers::Builder, field : Arrow::Field, wire : WireField) : UInt32
+        dt = WireField.plain_type(field.data_type)
 
-        child_offsets = case dt.kind
-                        when .list?
-                          elem_field = Arrow::Field.new(dt.list_element_name, dt.list_element_type, nullable: true)
-                          [build_field(fb, elem_field)]
-                        when .struct?
-                          dt.struct_fields.map do |cname, cdt|
-                            build_field(fb, Arrow::Field.new(cname, cdt, nullable: true))
-                          end
-                        when .map?
-                          key_off = build_field(fb, Arrow::Field.new(dt.map_key_name, dt.map_key_type, nullable: false))
-                          val_off = build_field(fb, Arrow::Field.new(dt.map_value_name, dt.map_value_type, nullable: true))
-                          kv_vec = fb.create_offset_vector([key_off, val_off])
-                          fb.start_object(0)
-                          st_type_off = fb.end_object
-                          entries_name_off = fb.create_string("entries")
-                          fb.start_object(7)
-                          fb.add_uoffset(0, entries_name_off)
-                          fb.add_bool(1, false, false)
-                          fb.add_u8(2, ARROW_TYPE_STRUCT, 0_u8)
-                          fb.add_uoffset(3, st_type_off)
-                          fb.add_uoffset(5, kv_vec)
-                          [fb.end_object]
-                        else
-                          [] of UInt32
-                        end
+        child_wires = dt.map? ? wire.children[0].children : wire.children
+        child_offsets = (dt.child_fields || [] of Arrow::Field).map_with_index do |child, i|
+          build_field(fb, child, child_wires[i])
+        end
+        child_offsets = [build_map_entries(fb, child_offsets)] if dt.map?
         children_vec = fb.create_offset_vector(child_offsets)
 
         type_disc, type_off = build_arrow_type(fb, dt)
         name_off = fb.create_string(field.name)
         meta_vec = build_key_value_vector(fb, field.metadata)
+        dictionary_off = 0_u32
+        if id = wire.dictionary_id
+          _, index_off = build_arrow_type(fb, wire.index_type)
+          # DictionaryEncoding table: slot 0=id, slot 1=indexType, slot 2=isOrdered
+          fb.start_object(4)
+          fb.add_i64(0, id, 0_i64)
+          fb.add_uoffset(1, index_off)
+          fb.add_bool(2, wire.ordered?, false)
+          dictionary_off = fb.end_object
+        end
 
         # Field table:
         # 0: name, 1: nullable, 2: type_type, 3: type, 4: dictionary, 5: children, 6: custom_metadata
@@ -579,8 +708,24 @@ module Arrow
         fb.add_bool(1, field.nullable?, false)
         fb.add_u8(2, type_disc, 0_u8)
         fb.add_uoffset(3, type_off)
+        fb.add_uoffset(4, dictionary_off) if dictionary_off != 0_u32
         fb.add_uoffset(5, children_vec)
         fb.add_uoffset(6, meta_vec) if meta_vec != 0_u32
+        fb.end_object
+      end
+
+      # Wraps the key and value fields of a map in the struct the format asks for.
+      private def build_map_entries(fb : FlatBuffers::Builder, children : Array(UInt32)) : UInt32
+        children_vec = fb.create_offset_vector(children)
+        fb.start_object(0)
+        type_off = fb.end_object
+        name_off = fb.create_string("entries")
+        fb.start_object(7)
+        fb.add_uoffset(0, name_off)
+        fb.add_bool(1, false, false)
+        fb.add_u8(2, ARROW_TYPE_STRUCT, 0_u8)
+        fb.add_uoffset(3, type_off)
+        fb.add_uoffset(5, children_vec)
         fb.end_object
       end
 
@@ -608,6 +753,10 @@ module Arrow
           build_int_type(fb, 32, false)
         when .uint64?
           build_int_type(fb, 64, false)
+        when .float16?
+          fb.start_object(1)
+          fb.add_i16(0, PRECISION_HALF, 0_i16)
+          {ARROW_TYPE_FLOATING_POINT, fb.end_object}
         when .float32?
           fb.start_object(1)
           fb.add_i16(0, PRECISION_SINGLE, 0_i16)
@@ -628,6 +777,16 @@ module Arrow
           fb.start_object(1)
           fb.add_i16(0, DATE_UNIT_DAY, DATE_UNIT_MILLISECOND)
           {ARROW_TYPE_DATE, fb.end_object}
+        when .date64?
+          fb.start_object(1)
+          fb.add_i16(0, DATE_UNIT_MILLISECOND, DATE_UNIT_MILLISECOND)
+          {ARROW_TYPE_DATE, fb.end_object}
+        when .time32?, .time64?
+          unit = to_arrow_time_unit(dt.time_unit || Arrow::TimeUnit::Nanosecond)
+          fb.start_object(2)
+          fb.add_i16(0, unit, TIME_UNIT_MILLISECOND)
+          fb.add_i32(1, dt.kind.time32? ? 32 : 64, 32)
+          {ARROW_TYPE_TIME, fb.end_object}
         when .timestamp?
           tz_off = (tz = dt.timezone) ? fb.create_string(tz) : 0_u32
           unit = to_arrow_time_unit(dt.time_unit || Arrow::TimeUnit::Nanosecond)
@@ -641,6 +800,29 @@ module Arrow
           fb.start_object(1)
           fb.add_i16(0, unit, TIME_UNIT_MILLISECOND)
           {ARROW_TYPE_DURATION, fb.end_object}
+        when .fixed_size_binary?
+          fb.start_object(1)
+          fb.add_i32(0, dt.fixed_byte_width, 0)
+          {ARROW_TYPE_FIXED_SIZE_BINARY, fb.end_object}
+        when .fixed_size_list?
+          fb.start_object(1)
+          fb.add_i32(0, dt.fixed_list_size, 0)
+          {ARROW_TYPE_FIXED_SIZE_LIST, fb.end_object}
+        when .union?
+          ids = dt.union_type_ids || [] of Int8
+          fb.start_vector(4, ids.size, 4)
+          ids.reverse_each { |id| fb.place_i32(id.to_i32) }
+          ids_vec = fb.end_vector(ids.size)
+          fb.start_object(2)
+          fb.add_i16(0, dt.union_mode.try(&.dense?) ? UNION_MODE_DENSE : UNION_MODE_SPARSE, UNION_MODE_SPARSE)
+          fb.add_uoffset(1, ids_vec)
+          {ARROW_TYPE_UNION, fb.end_object}
+        when .run_end_encoded?
+          fb.start_object(0)
+          {ARROW_TYPE_RUN_END_ENCODED, fb.end_object}
+        when .list_view?
+          fb.start_object(0)
+          {ARROW_TYPE_LIST_VIEW, fb.end_object}
         when .list?
           fb.start_object(0)
           {ARROW_TYPE_LIST, fb.end_object}
@@ -651,12 +833,21 @@ module Arrow
           fb.start_object(1)
           fb.add_bool(0, dt.keys_sorted?, false)
           {ARROW_TYPE_MAP, fb.end_object}
-        when .decimal128?
+        when .decimal32?, .decimal64?, .decimal128?, .decimal256?
           fb.start_object(3)
           fb.add_i32(0, dt.decimal_precision.to_i32, 0)
           fb.add_i32(1, dt.decimal_scale.to_i32, 0)
-          fb.add_i32(2, 128, 128)
+          fb.add_i32(2, (dt.primitive_byte_width || 16) * 8, 128)
           {ARROW_TYPE_DECIMAL, fb.end_object}
+        when .interval?
+          unit = case dt.interval_unit || Arrow::IntervalUnit::MonthDayNano
+                 when .year_month? then INTERVAL_UNIT_YEAR_MONTH
+                 when .day_time?   then INTERVAL_UNIT_DAY_TIME
+                 else                   INTERVAL_UNIT_MONTH_DAY_NANO
+                 end
+          fb.start_object(1)
+          fb.add_i16(0, unit, INTERVAL_UNIT_YEAR_MONTH)
+          {ARROW_TYPE_INTERVAL, fb.end_object}
         else
           raise UnsupportedError.new("Arrow IPC does not support encoding DataType #{dt}")
         end
@@ -669,17 +860,51 @@ module Arrow
         {ARROW_TYPE_INT, fb.end_object}
       end
 
-      private def parse_field(table : FlatBuffers::Table) : Arrow::Field
+      private def parse_field(table : FlatBuffers::Table, budget : ParseBudget, depth : Int32) : {Arrow::Field, WireField}
+        raise Error.new("Arrow IPC schema is nested too deep (limit #{MAX_FIELD_DEPTH})") if depth > MAX_FIELD_DEPTH
         name = table.get_string(0) || ""
+        budget.spend(name.bytesize)
         nullable = table.get_bool(1, false)
         type_disc = table.get_u8(2, 0_u8)
         type_tbl = table.get_table(3)
-        child_tables = table.get_table_vector(5)
-        children = child_tables.map { |ct| parse_field(ct) }
-        metadata = parse_key_value_vector(table, 6)
+        child_wires = [] of WireField
+        children = table.get_table_vector(5).map do |ct|
+          child, child_wire = parse_field(ct, budget, depth + 1)
+          child_wires << child_wire
+          child
+        end
+        metadata = parse_key_value_vector(table, 6, budget)
 
         dt = parse_arrow_type(type_disc, type_tbl, children)
-        Arrow::Field.new(name, dt, nullable: nullable, metadata: metadata)
+        layout = case type_disc
+                 when ARROW_TYPE_LARGE_UTF8, ARROW_TYPE_LARGE_BINARY, ARROW_TYPE_LARGE_LIST, ARROW_TYPE_LARGE_LIST_VIEW
+                   WireField::Layout::Large
+                 when ARROW_TYPE_UTF8_VIEW, ARROW_TYPE_BINARY_VIEW
+                   WireField::Layout::View
+                 else
+                   WireField::Layout::Small
+                 end
+        wire = WireField.new(layout, child_wires)
+
+        if encoding = table.get_table(4)
+          id = encoding.get_i64(0, 0_i64)
+          index_type = parse_index_type(encoding.get_table(1))
+          known = budget.dictionaries[id]? || (budget.dictionaries[id] = {dt, wire})
+          unless known[0].same_layout?(dt)
+            raise Error.new("Arrow IPC dictionary #{id} is declared as both #{known[0]} and #{dt}")
+          end
+          ordered = encoding.get_bool(2, false)
+          dt = Arrow::DataType.new(Arrow::TypeKind::Dictionary, child_types: [Arrow::DataType.int32, dt], keys_sorted: ordered)
+          wire = WireField.new(layout, child_wires, id, index_type, ordered)
+        end
+
+        {Arrow::Field.new(name, dt, nullable: nullable, metadata: metadata), wire}
+      end
+
+      # An absent index type means signed 32-bit indices.
+      private def parse_index_type(table : FlatBuffers::Table?) : Arrow::DataType
+        return Arrow::DataType.int32 unless table
+        parse_arrow_type(ARROW_TYPE_INT, table, [] of Arrow::Field)
       end
 
       private def parse_arrow_type(
@@ -712,6 +937,7 @@ module Arrow
           t = type_tbl || raise Error.new("Arrow IPC FloatingPoint field missing type table")
           precision = t.get_i16(0, PRECISION_HALF)
           case precision
+          when PRECISION_HALF   then Arrow::DataType.float16
           when PRECISION_SINGLE then Arrow::DataType.float32
           when PRECISION_DOUBLE then Arrow::DataType.float64
           else
@@ -724,10 +950,21 @@ module Arrow
         when ARROW_TYPE_DATE
           t = type_tbl || raise Error.new("Arrow IPC Date field missing type table")
           unit = t.get_i16(0, DATE_UNIT_MILLISECOND)
-          unless unit == DATE_UNIT_DAY
-            raise UnsupportedError.new("Unsupported Arrow Date unit #{unit} (only Date32/DAY supported)")
+          case unit
+          when DATE_UNIT_DAY         then Arrow::DataType.date32
+          when DATE_UNIT_MILLISECOND then Arrow::DataType.date64
+          else
+            raise UnsupportedError.new("Unsupported Arrow Date unit #{unit}")
           end
-          Arrow::DataType.date32
+        when ARROW_TYPE_TIME
+          t = type_tbl || raise Error.new("Arrow IPC Time field missing type table")
+          unit = from_arrow_time_unit(t.get_i16(0, TIME_UNIT_MILLISECOND))
+          case bit_width = t.get_i32(1, 32)
+          when 32 then Arrow::DataType.time32(unit)
+          when 64 then Arrow::DataType.time64(unit)
+          else
+            raise UnsupportedError.new("Unsupported Arrow Time bitWidth #{bit_width}")
+          end
         when ARROW_TYPE_TIMESTAMP
           t = type_tbl || raise Error.new("Arrow IPC Timestamp field missing type table")
           unit = from_arrow_time_unit(t.get_i16(0, TIME_UNIT_SECOND))
@@ -738,42 +975,82 @@ module Arrow
           t = type_tbl || raise Error.new("Arrow IPC Duration field missing type table")
           unit = from_arrow_time_unit(t.get_i16(0, TIME_UNIT_MILLISECOND))
           Arrow::DataType.duration(unit)
-        when ARROW_TYPE_LIST
+        when ARROW_TYPE_INTERVAL
+          t = type_tbl || raise Error.new("Arrow IPC Interval field missing type table")
+          case unit = t.get_i16(0, INTERVAL_UNIT_YEAR_MONTH)
+          when INTERVAL_UNIT_YEAR_MONTH     then Arrow::DataType.interval(Arrow::IntervalUnit::YearMonth)
+          when INTERVAL_UNIT_DAY_TIME       then Arrow::DataType.interval(Arrow::IntervalUnit::DayTime)
+          when INTERVAL_UNIT_MONTH_DAY_NANO then Arrow::DataType.interval(Arrow::IntervalUnit::MonthDayNano)
+          else
+            raise UnsupportedError.new("Unsupported Arrow Interval unit #{unit}")
+          end
+        when ARROW_TYPE_LIST, ARROW_TYPE_LARGE_LIST
           if children.empty?
             raise Error.new("Arrow IPC List field missing element child")
           end
-          Arrow::DataType.list(children[0].data_type, children[0].name)
+          Arrow::DataType.list(children[0])
+        when ARROW_TYPE_LIST_VIEW, ARROW_TYPE_LARGE_LIST_VIEW
+          Arrow::DataType.list_view(children[0]? || raise Error.new("Arrow IPC ListView field missing element child"))
+        when ARROW_TYPE_FIXED_SIZE_LIST
+          t = type_tbl || raise Error.new("Arrow IPC FixedSizeList field missing type table")
+          element = children[0]? || raise Error.new("Arrow IPC FixedSizeList field missing element child")
+          Arrow::DataType.fixed_size_list(element, t.get_i32(0, 0))
+        when ARROW_TYPE_FIXED_SIZE_BINARY
+          t = type_tbl || raise Error.new("Arrow IPC FixedSizeBinary field missing type table")
+          Arrow::DataType.fixed_size_binary(t.get_i32(0, 0))
+        when ARROW_TYPE_UNION
+          parse_union_type(type_tbl || raise(Error.new("Arrow IPC Union field missing type table")), children)
+        when ARROW_TYPE_RUN_END_ENCODED
+          unless children.size == 2
+            raise Error.new("Arrow IPC RunEndEncoded field must have 2 children, got #{children.size}")
+          end
+          Arrow::DataType.run_end_encoded(children[1], children[0].data_type)
         when ARROW_TYPE_STRUCT
-          struct_fields = children.map { |c| {c.name, c.data_type} }
-          Arrow::DataType.struct_type(struct_fields)
+          Arrow::DataType.struct_type(children)
         when ARROW_TYPE_MAP
           keys_sorted = type_tbl ? type_tbl.get_bool(0, false) : false
           if children.empty? || !children[0].data_type.struct?
             raise Error.new("Arrow IPC Map field missing entries struct child")
           end
-          sfields = children[0].data_type.struct_fields
-          if sfields.size < 2
-            raise Error.new("Arrow IPC Map entries struct must have at least 2 fields")
+          entry_fields = children[0].data_type.child_fields || [] of Arrow::Field
+          unless entry_fields.size == 2
+            raise Error.new("Arrow IPC Map entries struct must have 2 fields, got #{entry_fields.size}")
           end
-          Arrow::DataType.map(
-            sfields[0][1],
-            sfields[1][1],
-            key_name: sfields[0][0],
-            value_name: sfields[1][0],
-            keys_sorted: keys_sorted,
-          )
+          Arrow::DataType.map(entry_fields[0], entry_fields[1], keys_sorted: keys_sorted)
         when ARROW_TYPE_DECIMAL
           t = type_tbl || raise Error.new("Arrow IPC Decimal field missing type table")
-          precision = t.get_i32(0, 38)
+          precision = t.get_i32(0, 0)
           scale = t.get_i32(1, 0)
           bit_width = t.get_i32(2, 128)
-          unless bit_width == 128
-            raise UnsupportedError.new("Unsupported Arrow Decimal bitWidth #{bit_width} (only 128 supported)")
+          case bit_width
+          when  32 then Arrow::DataType.decimal32(precision, scale)
+          when  64 then Arrow::DataType.decimal64(precision, scale)
+          when 128 then Arrow::DataType.decimal128(precision, scale)
+          when 256 then Arrow::DataType.decimal256(precision, scale)
+          else
+            raise UnsupportedError.new("Unsupported Arrow Decimal bitWidth #{bit_width}")
           end
-          Arrow::DataType.decimal128(precision, scale)
         else
           raise UnsupportedError.new("Unsupported Arrow IPC Type discriminator #{type_disc}")
         end
+      end
+
+      # Members get the ids 0, 1, ... unless the type lists others.
+      private def parse_union_type(table : FlatBuffers::Table, children : Array(Arrow::Field)) : Arrow::DataType
+        mode = case raw = table.get_i16(0, UNION_MODE_SPARSE)
+               when UNION_MODE_SPARSE then Arrow::UnionMode::Sparse
+               when UNION_MODE_DENSE  then Arrow::UnionMode::Dense
+               else                        raise UnsupportedError.new("Unsupported Arrow UnionMode #{raw}")
+               end
+        ids = nil
+        if info = table.vector_info(1, elem_size: 4)
+          position, count = info
+          unless count == children.size
+            raise Error.new("Arrow IPC Union has #{children.size} members but #{count} type ids")
+          end
+          ids = Array(Int8).new(count) { |i| table.read_i32(position + i * 4).to_i8 }
+        end
+        Arrow::DataType.union(children, mode, ids)
       end
 
       private def build_key_value_vector(fb : FlatBuffers::Builder, meta : Hash(String, String)?) : UInt32
@@ -789,13 +1066,14 @@ module Arrow
         fb.create_offset_vector(kv_offsets)
       end
 
-      private def parse_key_value_vector(table : FlatBuffers::Table, slot : Int32) : Hash(String, String)?
+      private def parse_key_value_vector(table : FlatBuffers::Table, slot : Int32, budget : ParseBudget) : Hash(String, String)?
         kvs = table.get_table_vector(slot)
         return nil if kvs.empty?
         out = Hash(String, String).new(initial_capacity: kvs.size)
         kvs.each do |kv|
           k = kv.get_string(0)
           v = kv.get_string(1) || ""
+          budget.spend((k.try(&.bytesize) || 0) + v.bytesize)
           out[k] = v if k
         end
         out.empty? ? nil : out
@@ -815,7 +1093,7 @@ module Arrow
       end
 
       private def parse_block_vector(table : FlatBuffers::Table, slot : Int32) : Array(Block)
-        info = table.vector_info(slot)
+        info = table.vector_info(slot, elem_size: 24)
         return [] of Block unless info
         data_pos, len = info
         Array(Block).new(len) do |i|
@@ -854,45 +1132,24 @@ module Arrow
     module WireCodec
       extend self
 
-      # Writes an Arrow V5 encapsulated message:
-      # `0xFFFFFFFF` + 4-byte padded metadata len + Flatbuffers Message + 8-byte pad + aligned body buffers.
-      # Returns `{total_metadata_bytes, total_body_bytes}`.
-      def write_encapsulated_message(
-        io : IO,
-        fb_bytes : Bytes,
-        body_chunks : Array(Bytes),
-        body_length : Int64,
-      ) : {Int32, Int64}
-        padded_fb_len = IPC.align8(fb_bytes.size.to_i64).to_i32
-        fb_pad = padded_fb_len - fb_bytes.size
-
-        header = uninitialized UInt8[8]
-        IO::ByteFormat::LittleEndian.encode(CONTINUATION_MARKER, header.to_slice[0, 4])
-        IO::ByteFormat::LittleEndian.encode(padded_fb_len, header.to_slice[4, 4])
-        io.write(header.to_slice)
-        io.write(fb_bytes) if fb_bytes.size > 0
-        io.write(ZERO_PADDING_8[0, fb_pad]) if fb_pad > 0
-
-        written_body = 0_i64
-        body_chunks.each do |chunk|
-          sz = chunk.size
-          next if sz == 0
-          io.write(chunk)
-          rem = sz & 7
-          if rem != 0
-            pad = 8 - rem
-            io.write(ZERO_PADDING_8[0, pad])
-            written_body += sz.to_i64 + pad.to_i64
-          else
-            written_body += sz.to_i64
-          end
+      # Yields the message for `batch` alone, with dictionaries unpacked.
+      # :nodoc:
+      def with_batch_message(batch : Arrow::RecordBatch, pool : Arrow::MemoryPool, compression : Compression = :none, & : Message -> T) : T forall T
+        options = WriteOptions.new(compression: compression)
+        messages = [] of Message
+        begin
+          MessagePlanner.plan_batch(batch, batch.schema, WireField.for_writing(batch.schema, options), nil, options, pool, messages)
+          yield messages[0]
+        ensure
+          messages.each(&.release)
         end
+      end
 
-        if written_body != body_length
-          raise Error.new("Arrow IPC body length mismatch: wrote #{written_body}, expected #{body_length}")
-        end
-
-        {8 + padded_fb_len, body_length}
+      # Encodes and writes `batch` as an encapsulated Arrow IPC message, with
+      # dictionary-encoded columns written as plain ones.
+      # Returns `{meta_data_length, body_length}`.
+      def write_record_batch(io : IO, batch : Arrow::RecordBatch, pool : Arrow::MemoryPool) : {Int32, Int64}
+        with_batch_message(batch, pool, &.write_to(io))
       end
 
       # Writes the 8-byte Arrow IPC end-of-stream (`EOS_MARKER`) sentinel to `io`.
@@ -902,81 +1159,127 @@ module Arrow
 
       # Maximum permitted byte length of a single IPC Flatbuffer metadata header (64 MiB).
       MAX_METADATA_BYTES = 64 * 1024 * 1024
-      # Maximum permitted byte length of a single IPC message body (512 MiB).
-      MAX_BODY_BYTES = 512_i64 * 1024 * 1024
+      # Maximum permitted byte length of a single IPC message body (256 TiB, far beyond
+      # real memory).
+      MAX_BODY_BYTES = 1_i64 << 48
 
       # Reads the next encapsulated message from `io`, returning `{Message Table, body Bytes}`
-      # or `nil` on clean EOS / EOF.
+      # or `nil` on clean EOS / EOF. Raises `Arrow::Error` for truncated or malformed
+      # input and for a body over 2 GiB.
       def read_encapsulated_message(io : IO) : {FlatBuffers::Table, Bytes}?
-        first_buf = uninitialized UInt8[4]
-        bytes_read = read_up_to_4(io, first_buf.to_slice)
+        res = read_message(io, Arrow::MemoryPool.default)
+        return nil unless res
+        table, body = res
+        begin
+          if body.size > Int32::MAX
+            raise Error.new("Arrow IPC body of #{body.size} bytes does not fit in one Bytes")
+          end
+          bytes = Bytes.new(body.ptr, body.size.to_i32)
+          {table, body.owner ? bytes.dup : bytes}
+        ensure
+          body.owner.try(&.release)
+        end
+      end
+
+      # Reads the next encapsulated message from `io`, or returns `nil` on clean EOS / EOF.
+      # The body lives in `pool` memory (its `owner`, which the caller must release)
+      # unless `io` is a read-only `IO::Memory`, whose memory it then points into.
+      # :nodoc:
+      def read_message(io : IO, pool : Arrow::MemoryPool) : {FlatBuffers::Table, Body}?
+        IPC.wrap_decode_errors do
+          meta_len = read_metadata_length(io)
+          return nil unless meta_len
+          if meta_len < 0 || meta_len > MAX_METADATA_BYTES
+            raise Error.new("Invalid Arrow IPC metadata length: #{meta_len}")
+          end
+          check_available(io, meta_len.to_i64, "metadata")
+
+          meta_bytes = Bytes.new(meta_len)
+          io.read_fully(meta_bytes)
+          table = FlatBuffers::Table.root(meta_bytes)
+          body_len = table.get_i64(3, 0_i64)
+          if body_len < 0_i64 || body_len > MAX_BODY_BYTES
+            raise Error.new("Invalid Arrow IPC body length: #{body_len}")
+          end
+          bounded = check_available(io, body_len, "body")
+
+          body = if body_len == 0
+                   Body.new(Bytes.empty)
+                 elsif io.is_a?(IO::Memory) && !io.writable?
+                   slice = io.to_slice[io.pos, body_len.to_i32]
+                   io.pos += slice.size
+                   Body.new(slice)
+                 else
+                   Body.new(read_body(io, body_len, bounded, pool))
+                 end
+          {table, body}
+        end
+      end
+
+      # Returns `nil` at the end of the stream.
+      private def read_metadata_length(io : IO) : Int32?
+        word_bytes = uninitialized UInt8[4]
+        bytes_read = read_up_to_4(io, word_bytes.to_slice)
         return nil if bytes_read == 0
         raise Error.new("Truncated Arrow IPC message header (#{bytes_read} bytes)") if bytes_read < 4
 
-        first_word = IO::ByteFormat::LittleEndian.decode(UInt32, first_buf.to_slice)
-        meta_len = if first_word == CONTINUATION_MARKER
-                     len = io.read_bytes(Int32, IO::ByteFormat::LittleEndian)
-                     return nil if len == 0
-                     len
-                   elsif first_word == 0_u32
-                     return nil
-                   else
-                     if first_word > Int32::MAX.to_u32
-                       raise Error.new("Invalid Arrow IPC metadata length: #{first_word}")
-                     end
-                     first_word.to_i32
-                   end
+        word = IO::ByteFormat::LittleEndian.decode(UInt32, word_bytes.to_slice)
+        return nil if word == 0_u32
+        unless word == CONTINUATION_MARKER
+          raise Error.new("Invalid Arrow IPC metadata length: #{word}") if word > Int32::MAX.to_u32
+          return word.to_i32
+        end
+        length = io.read_bytes(Int32, IO::ByteFormat::LittleEndian)
+        length == 0 ? nil : length
+      end
 
-        if meta_len < 0 || meta_len > MAX_METADATA_BYTES
-          raise Error.new("Invalid Arrow IPC metadata length: #{meta_len}")
+      # Raises when `io` is known to end before `length` more bytes. Returns whether
+      # that is known, that is, whether allocating `length` bytes up front is safe.
+      private def check_available(io : IO, length : Int64, name : String) : Bool
+        remaining = case io
+                    when IO::Memory
+                      io.bytesize.to_i64 - io.pos
+                    when ::File
+                      return false unless io.info.type.file?
+                      io.size - io.pos
+                    else
+                      return false
+                    end
+        if length > remaining
+          raise Error.new("Truncated Arrow IPC data: #{name} length #{length} exceeds the #{remaining} bytes left")
         end
-        if io.is_a?(IO::Memory) && meta_len > io.bytesize - io.pos
-          raise IO::EOFError.new("Arrow IPC metadata length #{meta_len} exceeds remaining buffer (#{io.bytesize - io.pos})")
-        end
+        true
+      end
 
-        meta_bytes = if io.is_a?(IO::Memory) && !io.writable?
-                       slice = meta_len > 0 ? io.to_slice[io.pos, meta_len] : Bytes.empty
-                       io.pos += meta_len
-                       slice
-                     else
-                       buf = Bytes.new(meta_len)
-                       io.read_fully(buf) if meta_len > 0
-                       buf
-                     end
+      # Largest read buffer allocated on the word of a length prefix alone.
+      READ_CHUNK_BYTES = 16 * 1024 * 1024
 
-        msg_table = begin
-          FlatBuffers::Table.root(meta_bytes)
-        rescue ex : ::FlatBuffers::Error
-          raise Error.new(ex.message, cause: ex)
+      # Reads exactly `size` bytes. Unless `bounded`, the buffer grows as data arrives,
+      # so that a corrupt length on a short stream does not allocate gigabytes.
+      private def read_body(io : IO, size : Int64, bounded : Bool, pool : Arrow::MemoryPool) : Arrow::AlignedBuffer
+        capacity = bounded ? size : Math.min(size, READ_CHUNK_BYTES.to_i64)
+        buffer = Arrow::AlignedBuffer.allocate(capacity, pool: pool, zero: false)
+        filled = 0_i64
+        begin
+          while true
+            while filled < capacity
+              chunk = Math.min(capacity - filled, 1_i64 << 30).to_i32
+              io.read_fully(Bytes.new(buffer.data_ptr + filled, chunk))
+              filled += chunk
+            end
+            return buffer if filled == size
+            capacity = Math.min(size, capacity * 4)
+            grown = Arrow::AlignedBuffer.allocate(capacity, pool: pool, zero: false)
+            buffer.data_ptr.copy_to(grown.data_ptr, filled)
+            buffer.release
+            buffer = grown
+          end
+        rescue ex
+          buffer.release
+          raise ex
         end
-        body_len = begin
-          msg_table.get_i64(3, 0_i64)
-        rescue ex : ::FlatBuffers::Error
-          raise Error.new(ex.message, cause: ex)
-        end
-        if body_len < 0_i64 || body_len > MAX_BODY_BYTES
-          raise Error.new("Invalid Arrow IPC body length: #{body_len}")
-        end
-        if io.is_a?(IO::Memory) && body_len > (io.bytesize - io.pos).to_i64
-          raise IO::EOFError.new("Arrow IPC body length #{body_len} exceeds remaining buffer (#{io.bytesize - io.pos})")
-        end
-
-        body_bytes = if body_len > 0_i64
-                       blen = body_len.to_i32
-                       if io.is_a?(IO::Memory) && !io.writable?
-                         slice = io.to_slice[io.pos, blen]
-                         io.pos += blen
-                         slice
-                       else
-                         buf = Bytes.new(blen)
-                         io.read_fully(buf)
-                         buf
-                       end
-                     else
-                       Bytes.empty
-                     end
-
-        {msg_table, body_bytes}
+      ensure
+        Arrow.keep_alive(grown)
       end
 
       # Unwraps a Flatbuffer `Message` table from:
@@ -990,7 +1293,7 @@ module Arrow
         fb_bytes = if first_word == CONTINUATION_MARKER
                      raise Error.new("Truncated Arrow IPC v5 message header") if bytes.size < 8
                      meta_len = IO::ByteFormat::LittleEndian.decode(Int32, bytes[4, 4])
-                     if meta_len <= 0 || 8 + meta_len > bytes.size
+                     if meta_len <= 0 || meta_len > bytes.size - 8
                        raise Error.new("Invalid Arrow IPC v5 metadata length: #{meta_len} (buffer size #{bytes.size})")
                      end
                      bytes[8, meta_len]
@@ -1005,45 +1308,49 @@ module Arrow
                    end
 
         FlatBuffers::Table.root(fb_bytes)
-      rescue ex : ::FlatBuffers::Error
-        raise Error.new(ex.message, cause: ex)
+      rescue ex : ::FlatBuffers::Error | IndexError
+        raise Error.new("Malformed Arrow IPC data: #{ex.message}", cause: ex)
       end
 
-      private enum SegmentKind : UInt8
+      # :nodoc:
+      enum SegmentKind : UInt8
         RawBytes
         Utf8Offsets
         Utf8Data
         ListOffsets
       end
 
-      private struct BodySegment
+      # One buffer of a message body, materialized only when written.
+      # :nodoc:
+      struct BodySegment
         getter kind : SegmentKind
-        getter raw : Bytes
+        # Start of the bytes of a `RawBytes` segment.
+        getter ptr : Pointer(UInt8)
         getter view_col : (Arrow::Utf8ViewArray | Arrow::BinaryViewArray)?
         getter list_offsets : Pointer(Int32)
         getter list_len : Int32
         getter list_base : Int32
         getter byte_length : Int64
 
-        def self.raw(bytes : Bytes) : BodySegment
-          new(SegmentKind::RawBytes, bytes, nil, Pointer(Int32).null, 0, 0, bytes.size.to_i64)
+        def self.raw(ptr : Pointer(UInt8), byte_len : Int64) : BodySegment
+          new(SegmentKind::RawBytes, ptr, nil, Pointer(Int32).null, 0, 0, byte_len)
         end
 
         def self.utf8_offsets(col : Arrow::Utf8ViewArray | Arrow::BinaryViewArray, byte_len : Int64) : BodySegment
-          new(SegmentKind::Utf8Offsets, Bytes.empty, col, Pointer(Int32).null, 0, 0, byte_len)
+          new(SegmentKind::Utf8Offsets, Pointer(UInt8).null, col, Pointer(Int32).null, 0, 0, byte_len)
         end
 
         def self.utf8_data(col : Arrow::Utf8ViewArray | Arrow::BinaryViewArray, byte_len : Int64) : BodySegment
-          new(SegmentKind::Utf8Data, Bytes.empty, col, Pointer(Int32).null, 0, 0, byte_len)
+          new(SegmentKind::Utf8Data, Pointer(UInt8).null, col, Pointer(Int32).null, 0, 0, byte_len)
         end
 
         def self.list_offsets(ptr : Pointer(Int32), len : Int32, base : Int32) : BodySegment
-          new(SegmentKind::ListOffsets, Bytes.empty, nil, ptr, len, base, (len.to_i64 + 1_i64) * 4_i64)
+          new(SegmentKind::ListOffsets, Pointer(UInt8).null, nil, ptr, len, base, (len.to_i64 + 1_i64) * 4_i64)
         end
 
         def initialize(
           @kind : SegmentKind,
-          @raw : Bytes,
+          @ptr : Pointer(UInt8),
           @view_col : (Arrow::Utf8ViewArray | Arrow::BinaryViewArray)?,
           @list_offsets : Pointer(Int32),
           @list_len : Int32,
@@ -1083,7 +1390,7 @@ module Arrow
         end
       end
 
-      private def compute_utf8_total_bytes(col : Arrow::Utf8ViewArray | Arrow::BinaryViewArray) : Int64
+      protected def compute_utf8_total_bytes(col : Arrow::Utf8ViewArray | Arrow::BinaryViewArray) : Int64
         len = col.length
         null_cnt = col.null_count
         return 0_i64 if len == 0 || null_cnt == len
@@ -1159,6 +1466,8 @@ module Arrow
         end
 
         total
+      ensure
+        Arrow.keep_alive(col)
       end
 
       private def write_utf8_offsets_to_ptr(
@@ -1266,6 +1575,8 @@ module Arrow
             end
           end
         {% end %}
+      ensure
+        Arrow.keep_alive(col)
       end
 
       private def write_utf8_data_to_ptr(
@@ -1483,6 +1794,8 @@ module Arrow
           end
         end
         _ = null_heap_ptrs
+      ensure
+        Arrow.keep_alive(col)
       end
 
       private def write_utf8_offsets_to_io(
@@ -1496,7 +1809,7 @@ module Arrow
 
         if len == 0 || null_cnt == len
           Intrinsics.memset(staging.to_unsafe.as(Void*), 0_u8, (8192 * 4).to_u64, false)
-          rem = (len + 1) * 4
+          rem = (len.to_i64 + 1) * 4
           while rem > 0
             chunk = rem < 32_768 ? rem : 32_768
             io.write(staging_bytes[0, chunk])
@@ -1565,6 +1878,8 @@ module Arrow
           end
           io.write(staging_bytes[0, out_idx * 4]) if out_idx > 0
         {% end %}
+      ensure
+        Arrow.keep_alive(col)
       end
 
       private def write_utf8_data_to_io(
@@ -1685,6 +2000,8 @@ module Arrow
 
         io.write(Bytes.new(st_ptr, st_pos)) if st_pos > 0
         _ = null_heap_ptrs
+      ensure
+        Arrow.keep_alive(col)
       end
 
       private def write_list_offsets_to_ptr(
@@ -2004,6 +2321,8 @@ module Arrow
           end
           _ = fn_heap_ptrs
         {% end %}
+      ensure
+        Arrow.keep_alive(col)
       end
 
       protected def write_segments_to_ptr(dst_ptr : Pointer(UInt8), segments : Array(BodySegment)) : Int64
@@ -2042,7 +2361,7 @@ module Arrow
           end
           case seg.kind
           when .raw_bytes?
-            Intrinsics.memcpy((dst_ptr + pos).as(Void*), seg.raw.to_unsafe.as(Void*), sz.to_u64, false)
+            Intrinsics.memcpy((dst_ptr + pos).as(Void*), seg.ptr.as(Void*), sz.to_u64, false)
           when .utf8_offsets?
             if (vc = seg.view_col).is_a?(Arrow::Utf8ViewArray | Arrow::BinaryViewArray)
               write_utf8_offsets_to_ptr(vc, dst_ptr + pos)
@@ -2067,413 +2386,224 @@ module Arrow
         pos
       end
 
-      private def write_encapsulated_segments(
-        io : IO,
-        fb_bytes : Bytes,
-        segments : Array(BodySegment),
-        body_length : Int64,
-      ) : {Int32, Int64}
-        padded_fb_len = IPC.align8(fb_bytes.size.to_i64).to_i32
-        fb_pad = padded_fb_len - fb_bytes.size
-        meta_total = 8 + padded_fb_len
-
-        if io.is_a?(DirectWritableBuffer)
-          total_i64 = meta_total.to_i64 + body_length
-          if total_i64 <= Int32::MAX.to_i64
-            total = total_i64.to_i32
-            dst_slice = io.writable_slice(total)
-            dst_ptr = dst_slice.to_unsafe
-            IO::ByteFormat::LittleEndian.encode(CONTINUATION_MARKER, dst_slice[0, 4])
-            IO::ByteFormat::LittleEndian.encode(padded_fb_len, dst_slice[4, 4])
-            Intrinsics.memcpy((dst_ptr + 8).as(Void*), fb_bytes.to_unsafe.as(Void*), fb_bytes.size.to_u64, false) if fb_bytes.size > 0
-            zero_pad_ptr(dst_ptr + 8 + fb_bytes.size, fb_pad) if fb_pad > 0
-            written_body = write_segments_to_ptr(dst_ptr + meta_total, segments)
-            if written_body != body_length
-              raise Error.new("Arrow IPC body length mismatch: wrote #{written_body}, expected #{body_length}")
-            end
-            io.advance(total)
-            return {meta_total, body_length}
-          end
-        end
-
-        header = uninitialized UInt8[8]
-        IO::ByteFormat::LittleEndian.encode(CONTINUATION_MARKER, header.to_slice[0, 4])
-        IO::ByteFormat::LittleEndian.encode(padded_fb_len, header.to_slice[4, 4])
-        io.write(header.to_slice)
-        io.write(fb_bytes) if fb_bytes.size > 0
-        io.write(ZERO_PADDING_8[0, fb_pad]) if fb_pad > 0
-
-        written_body = 0_i64
+      # Writes the padded body to `io`, returning its size.
+      protected def write_segments_to_io(io : IO, segments : Array(BodySegment)) : Int64
+        written = 0_i64
         segments.each do |seg|
-          sz = seg.byte_length
-          next if sz == 0_i64
+          size = seg.byte_length
+          next if size == 0
+          col = seg.view_col
           case seg.kind
-          when .raw_bytes?
-            io.write(seg.raw)
-          when .utf8_offsets?
-            if (vc = seg.view_col).is_a?(Arrow::Utf8ViewArray | Arrow::BinaryViewArray)
-              write_utf8_offsets_to_io(vc, io)
+          in .raw_bytes?
+            offset = 0_i64
+            while offset < size
+              chunk = Math.min(size - offset, 1_i64 << 30).to_i32
+              io.write(Bytes.new(seg.ptr + offset, chunk))
+              offset += chunk
             end
-          when .utf8_data?
-            if (vc = seg.view_col).is_a?(Arrow::Utf8ViewArray | Arrow::BinaryViewArray)
-              write_utf8_data_to_io(vc, io, sz)
-            end
-          when .list_offsets?
+          in .utf8_offsets?
+            write_utf8_offsets_to_io(col, io) if col.is_a?(Arrow::Utf8ViewArray | Arrow::BinaryViewArray)
+          in .utf8_data?
+            write_utf8_data_to_io(col, io, size) if col.is_a?(Arrow::Utf8ViewArray | Arrow::BinaryViewArray)
+          in .list_offsets?
             write_list_offsets_to_io(seg.list_offsets, seg.list_len, seg.list_base, io)
           end
-          rem = (sz & 7_i64).to_i32
-          if rem != 0
-            pad = 8 - rem
-            io.write(ZERO_PADDING_8[0, pad])
-            written_body += sz + pad.to_i64
-          else
-            written_body += sz
-          end
+          padded = IPC.align8(size)
+          io.write(ZERO_PADDING_8[0, (padded - size).to_i32]) if padded > size
+          written += padded
         end
-
-        if written_body != body_length
-          raise Error.new("Arrow IPC body length mismatch: wrote #{written_body}, expected #{body_length}")
-        end
-
-        {meta_total, body_length}
+        written
       end
 
-      # Encodes a `RecordBatch` into `{raw_flatbuffer_message, aligned_data_body}`
-      # with `bodyLength == aligned_data_body.size`, suitable for Arrow Flight
-      # `FlightData.{data_header, data_body}`.
-      def encode_record_batch_parts(
-        batch : Arrow::RecordBatch,
-        pool : Arrow::MemoryPool,
-      ) : {Bytes, Bytes}
-        dense = batch.filtered? ? Arrow::Kernels.compact(batch, pool) : nil
-        target = dense || batch
-        temp_arrays = [] of Arrow::ColumnArray
-        temp_buffers = [] of Arrow::AlignedBuffer
-
-        begin
-          col_count = target.columns.size
-          nodes = Array(FieldNode).new(col_count)
-          buffers = Array(BufferMeta).new(col_count * 3)
-          segments = Array(BodySegment).new(col_count * 3)
-          body_offset = 0_i64
-
-          target.columns.each do |col|
-            body_offset = plan_column(col, nodes, buffers, segments, body_offset, temp_arrays, temp_buffers, pool)
-          end
-
-          fb_bytes = MetadataCodec.encode_record_batch_message(
-            target.row_count.to_i64,
-            nodes,
-            buffers,
-            body_offset,
-          )
-
-          body = if body_offset > 0_i64
-                   buf = alloc_uninitialized_bytes(body_offset.to_i32)
-                   written = write_segments_to_ptr(buf.to_unsafe, segments)
-                   if written != body_offset
-                     raise Error.new("Arrow IPC body length mismatch: wrote #{written}, expected #{body_offset}")
-                   end
-                   buf
-                 else
-                   Bytes.empty
-                 end
-
-          {fb_bytes, body}
-        ensure
-          temp_buffers.each(&.release)
-          temp_arrays.each(&.release)
-          dense.try(&.release)
-        end
-      end
-
-      # Encodes and writes a `RecordBatch` as an encapsulated Arrow IPC message.
-      # Returns `{meta_data_length, body_length}`.
-      def write_record_batch(
-        io : IO,
-        batch : Arrow::RecordBatch,
-        pool : Arrow::MemoryPool,
-      ) : {Int32, Int64}
-        dense = batch.filtered? ? Arrow::Kernels.compact(batch, pool) : nil
-        target = dense || batch
-        temp_arrays = [] of Arrow::ColumnArray
-        temp_buffers = [] of Arrow::AlignedBuffer
-
-        begin
-          col_count = target.columns.size
-          nodes = Array(FieldNode).new(col_count)
-          buffers = Array(BufferMeta).new(col_count * 3)
-          segments = Array(BodySegment).new(col_count * 3)
-          body_offset = 0_i64
-
-          target.columns.each do |col|
-            body_offset = plan_column(col, nodes, buffers, segments, body_offset, temp_arrays, temp_buffers, pool)
-          end
-
-          stack_fb = uninitialized UInt8[2048]
-          fb_bytes = MetadataCodec.encode_record_batch_message_into(
-            stack_fb.to_slice,
-            target.row_count.to_i64,
-            nodes,
-            buffers,
-            body_offset,
-          )
-
-          write_encapsulated_segments(io, fb_bytes, segments, body_offset)
-        ensure
-          temp_buffers.each(&.release)
-          temp_arrays.each(&.release)
-          dense.try(&.release)
-        end
-      end
-
-      # Encodes an entire Arrow IPC Stream (`schema + batches + EOS`) into a single
-      # exact-sized `Bytes` allocation with zero intermediate `IO::Memory` reallocations
-      # and zero intermediate Utf8/offset temporary buffers.
-      protected def encode_stream_exact(
+      # Decodes a `Message(RecordBatch)` `table` and its body.
+      protected def decode_record_batch_message(
+        table : FlatBuffers::Table,
+        body : Body,
         schema : Arrow::Schema,
-        batches : Array(Arrow::RecordBatch),
         pool : Arrow::MemoryPool,
-      ) : Bytes
-        schema_fb = MetadataCodec.encode_schema_message(schema)
-        schema_padded = IPC.align8(schema_fb.size.to_i64).to_i32
-        schema_msg_len = 8 + schema_padded
-
-        denses = Array(Arrow::RecordBatch).new
-        temp_arrays = Array(Arrow::ColumnArray).new
-        temp_buffers = Array(Arrow::AlignedBuffer).new
-
-        begin
-          total_size = schema_msg_len.to_i64 + 8_i64 # schema + EOS
-          plans = Array({Bytes, Array(BodySegment), Int64}).new(batches.size)
-
-          batches.each do |batch|
-            dense = batch.filtered? ? Arrow::Kernels.compact(batch, pool) : nil
-            denses << dense if dense
-            target = dense || batch
-
-            col_count = target.columns.size
-            nodes = Array(FieldNode).new(col_count)
-            buffers = Array(BufferMeta).new(col_count * 3)
-            segments = Array(BodySegment).new(col_count * 3)
-            body_offset = 0_i64
-
-            target.columns.each do |col|
-              body_offset = plan_column(col, nodes, buffers, segments, body_offset, temp_arrays, temp_buffers, pool)
-            end
-
-            fb_bytes = MetadataCodec.encode_record_batch_message(
-              target.row_count.to_i64,
-              nodes,
-              buffers,
-              body_offset,
-            )
-            padded_fb = IPC.align8(fb_bytes.size.to_i64).to_i32
-            total_size += 8_i64 + padded_fb.to_i64 + body_offset
-            plans << {fb_bytes, segments, body_offset}
-          end
-
-          if total_size > Int32::MAX.to_i64
-            raise Error.new("Arrow IPC stream size #{total_size} exceeds maximum single Bytes capacity")
-          end
-
-          result = alloc_uninitialized_bytes(total_size.to_i32)
-          dst = result.to_unsafe
-          pos = 0_i64
-
-          # Write Schema message
-          IO::ByteFormat::LittleEndian.encode(CONTINUATION_MARKER, result[0, 4])
-          IO::ByteFormat::LittleEndian.encode(schema_padded, result[4, 4])
-          Intrinsics.memcpy((dst + 8).as(Void*), schema_fb.to_unsafe.as(Void*), schema_fb.size.to_u64, false) if schema_fb.size > 0
-          schema_pad = schema_padded - schema_fb.size
-          zero_pad_ptr(dst + 8 + schema_fb.size, schema_pad) if schema_pad > 0
-          pos = schema_msg_len.to_i64
-
-          # Write each RecordBatch message directly into `result`
-          plans.each do |fb_bytes, segments, body_offset|
-            padded_fb = IPC.align8(fb_bytes.size.to_i64).to_i32
-            fb_pad = padded_fb - fb_bytes.size
-            IO::ByteFormat::LittleEndian.encode(CONTINUATION_MARKER, result[pos.to_i32, 4])
-            IO::ByteFormat::LittleEndian.encode(padded_fb, result[pos.to_i32 + 4, 4])
-            pos += 8_i64
-            Intrinsics.memcpy((dst + pos).as(Void*), fb_bytes.to_unsafe.as(Void*), fb_bytes.size.to_u64, false) if fb_bytes.size > 0
-            pos += fb_bytes.size.to_i64
-            if fb_pad > 0
-              zero_pad_ptr(dst + pos, fb_pad)
-              pos += fb_pad.to_i64
-            end
-            written = write_segments_to_ptr(dst + pos, segments)
-            if written != body_offset
-              raise Error.new("Arrow IPC body length mismatch: wrote #{written}, expected #{body_offset}")
-            end
-            pos += body_offset
-          end
-
-          # Write EOS marker
-          Intrinsics.memcpy((dst + pos).as(Void*), EOS_MARKER.to_unsafe.as(Void*), 8_u64, false)
-          result
-        ensure
-          temp_buffers.each(&.release)
-          temp_arrays.each(&.release)
-          denses.each(&.release)
+        dictionaries : DictionaryStore? = nil,
+        projection : Projection? = nil,
+      ) : Arrow::RecordBatch
+        header_type = table.get_u8(1, 0_u8)
+        unless header_type == MESSAGE_HEADER_RECORD_BATCH
+          raise Error.new("Expected Arrow IPC RecordBatch message (3), got header_type=#{header_type}")
         end
+        rb_table = table.get_table(2) || raise Error.new("Arrow IPC RecordBatch message missing header table")
+        version = MetadataCodec.checked_version(table)
+        decode_record_batch(rb_table, body, schema, pool, dictionaries, version, MetadataCodec.legacy_codec(table, version), projection)
       end
 
-      # Encodes an entire Arrow IPC File (Feather v2) directly into an empty writable
-      # `IO::Memory` with a single exact-sized allocation and zero intermediate buffers.
-      protected def write_file_into_memory(
-        io : IO::Memory,
+      # Decodes a `Message(DictionaryBatch)` `table` and its body into `store`.
+      protected def decode_dictionary_batch_message(
+        table : FlatBuffers::Table,
+        body : Body,
         schema : Arrow::Schema,
-        batches : Array(Arrow::RecordBatch),
-        pool : Arrow::MemoryPool,
+        store : DictionaryStore,
+        allow_replacement : Bool,
       ) : Nil
-        schema_fb = MetadataCodec.encode_schema_message(schema)
-        schema_padded = IPC.align8(schema_fb.size.to_i64).to_i32
-        schema_msg_len = 8 + schema_padded
-
-        denses = Array(Arrow::RecordBatch).new
-        temp_arrays = Array(Arrow::ColumnArray).new
-        temp_buffers = Array(Arrow::AlignedBuffer).new
-
-        begin
-          cur_pos = FILE_HEADER_MAGIC.size.to_i64 + schema_msg_len.to_i64
-          blocks = Array(Block).new(batches.size)
-          plans = Array({Bytes, Array(BodySegment), Int64}).new(batches.size)
-
-          batches.each do |batch|
-            dense = batch.filtered? ? Arrow::Kernels.compact(batch, pool) : nil
-            denses << dense if dense
-            target = dense || batch
-
-            col_count = target.columns.size
-            nodes = Array(FieldNode).new(col_count)
-            buffers = Array(BufferMeta).new(col_count * 3)
-            segments = Array(BodySegment).new(col_count * 3)
-            body_offset = 0_i64
-
-            target.columns.each do |col|
-              body_offset = plan_column(col, nodes, buffers, segments, body_offset, temp_arrays, temp_buffers, pool)
-            end
-
-            fb_bytes = MetadataCodec.encode_record_batch_message(
-              target.row_count.to_i64,
-              nodes,
-              buffers,
-              body_offset,
-            )
-            padded_fb = IPC.align8(fb_bytes.size.to_i64).to_i32
-            meta_len = 8 + padded_fb
-            blocks << Block.new(cur_pos, meta_len, body_offset)
-            cur_pos += meta_len.to_i64 + body_offset
-            plans << {fb_bytes, segments, body_offset}
-          end
-
-          footer_bytes = MetadataCodec.encode_footer(schema, [] of Block, blocks)
-          total_size = cur_pos + 8_i64 + footer_bytes.size.to_i64 + 10_i64
-          if total_size > Int32::MAX.to_i64
-            raise Error.new("Arrow IPC file size #{total_size} exceeds maximum single IO::Memory capacity")
-          end
-
-          total_i32 = total_size.to_i32
-          io.pos = total_i32 - 1
-          io.write_byte(0_u8)
-          out_slice = io.to_slice
-          dst = out_slice.to_unsafe
-
-          # Header magic + Schema message
-          Intrinsics.memcpy(dst.as(Void*), FILE_HEADER_MAGIC.to_unsafe.as(Void*), 8_u64, false)
-          pos = 8_i64
-          IO::ByteFormat::LittleEndian.encode(CONTINUATION_MARKER, out_slice[pos.to_i32, 4])
-          IO::ByteFormat::LittleEndian.encode(schema_padded, out_slice[pos.to_i32 + 4, 4])
-          pos += 8_i64
-          Intrinsics.memcpy((dst + pos).as(Void*), schema_fb.to_unsafe.as(Void*), schema_fb.size.to_u64, false) if schema_fb.size > 0
-          pos += schema_fb.size.to_i64
-          schema_pad = schema_padded - schema_fb.size
-          if schema_pad > 0
-            zero_pad_ptr(dst + pos, schema_pad)
-            pos += schema_pad.to_i64
-          end
-
-          # RecordBatch messages
-          plans.each do |fb_bytes, segments, body_offset|
-            padded_fb = IPC.align8(fb_bytes.size.to_i64).to_i32
-            fb_pad = padded_fb - fb_bytes.size
-            IO::ByteFormat::LittleEndian.encode(CONTINUATION_MARKER, out_slice[pos.to_i32, 4])
-            IO::ByteFormat::LittleEndian.encode(padded_fb, out_slice[pos.to_i32 + 4, 4])
-            pos += 8_i64
-            Intrinsics.memcpy((dst + pos).as(Void*), fb_bytes.to_unsafe.as(Void*), fb_bytes.size.to_u64, false) if fb_bytes.size > 0
-            pos += fb_bytes.size.to_i64
-            if fb_pad > 0
-              zero_pad_ptr(dst + pos, fb_pad)
-              pos += fb_pad.to_i64
-            end
-            written = write_segments_to_ptr(dst + pos, segments)
-            if written != body_offset
-              raise Error.new("Arrow IPC body length mismatch: wrote #{written}, expected #{body_offset}")
-            end
-            pos += body_offset
-          end
-
-          # EOS + Footer + FooterLen + Trailing Magic
-          Intrinsics.memcpy((dst + pos).as(Void*), EOS_MARKER.to_unsafe.as(Void*), 8_u64, false)
-          pos += 8_i64
-          Intrinsics.memcpy((dst + pos).as(Void*), footer_bytes.to_unsafe.as(Void*), footer_bytes.size.to_u64, false) if footer_bytes.size > 0
-          pos += footer_bytes.size.to_i64
-          IO::ByteFormat::LittleEndian.encode(footer_bytes.size.to_i32, out_slice[pos.to_i32, 4])
-          pos += 4_i64
-          Intrinsics.memcpy((dst + pos).as(Void*), FILE_MAGIC.to_unsafe.as(Void*), 6_u64, false)
-        ensure
-          temp_buffers.each(&.release)
-          temp_arrays.each(&.release)
-          denses.each(&.release)
+        header_type = table.get_u8(1, 0_u8)
+        unless header_type == MESSAGE_HEADER_DICTIONARY_BATCH
+          raise Error.new("Expected Arrow IPC DictionaryBatch message (2), got header_type=#{header_type}")
         end
+        dict_table = table.get_table(2) || raise Error.new("Arrow IPC DictionaryBatch message missing header table")
+        id = dict_table.get_i64(0, 0_i64)
+        delta = dict_table.get_bool(2, false)
+        rb_table = dict_table.get_table(1) || raise Error.new("Arrow IPC DictionaryBatch #{id} missing data")
+        types = schema.is_a?(WireSchema) ? schema.dictionary_types : nil
+        value_type, wire = types.try(&.[id]?) || raise Error.new("Arrow IPC DictionaryBatch id #{id} is not in the schema")
+        if !delta && !allow_replacement && store.has?(id)
+          raise Error.new("Arrow IPC file replaces dictionary #{id}; only deltas are allowed in files")
+        end
+        version = MetadataCodec.checked_version(table)
+        values = decode_columns(
+          rb_table, body, [value_type], [wire], store.pool, store, version,
+          MetadataCodec.legacy_codec(table, version), big_endian?(schema)
+        )[0]
+        store.add(id, values, delta)
       end
 
       # Decodes a `RecordBatch` from its Flatbuffers `RecordBatch` table and message body bytes.
+      # `dictionaries` supplies the values of dictionary-encoded columns, and
+      # `metadata_version` is that of the message, which decides whether unions have a
+      # validity buffer. `legacy_codec` names the codec of a body whose record batch does not,
+      # and `projection` picks columns, leaving the others undecoded.
       def decode_record_batch(
         rb_table : FlatBuffers::Table,
-        body : Bytes,
+        body : Bytes | Body,
         schema : Arrow::Schema,
         pool : Arrow::MemoryPool,
+        dictionaries : DictionaryStore? = nil,
+        metadata_version : Int16 = METADATA_VERSION_V5,
+        legacy_codec : Int8? = nil,
+        projection : Projection? = nil,
       ) : Arrow::RecordBatch
-        row_count = rb_table.get_i64(0, 0_i64)
-        if row_count < 0_i64 || row_count > Int32::MAX.to_i64
-          raise Error.new("Invalid Arrow IPC RecordBatch row_count: #{row_count}")
-        end
-
-        nodes_pos, nodes_len = if info = rb_table.vector_info(1, elem_size: 16)
-                                 info
-                               else
-                                 {0, 0}
-                               end
-        bufs_pos, bufs_len = if info = rb_table.vector_info(2, elem_size: 16)
-                               info
-                             else
-                               {0, 0}
-                             end
-        var_pos, var_len = if info = rb_table.vector_info(4, elem_size: 8)
-                             info
-                           else
-                             {0, 0}
-                           end
-
-        cursor = TableDecodeCursor.new(rb_table, nodes_pos, nodes_len, bufs_pos, bufs_len, var_pos, var_len)
-        cols = Array(Arrow::ColumnArray).new(schema.size)
-
-        begin
-          schema.fields.each do |field|
-            cols << decode_column(field.data_type, pointerof(cursor), body, pool)
+        body = Body.new(body) if body.is_a?(Bytes)
+        IPC.wrap_decode_errors do
+          row_count = rb_table.get_i64(0, 0_i64)
+          if row_count < 0_i64 || row_count > Int32::MAX.to_i64
+            raise Error.new("Invalid Arrow IPC RecordBatch row_count: #{row_count}")
           end
-          Arrow::RecordBatch.new(schema, cols, row_count.to_i32, nil)
-        rescue ex : ::FlatBuffers::Error
+
+          wires = schema.is_a?(WireSchema) ? schema.wire_fields : nil
+          cols = decode_columns(
+            rb_table, body, schema.fields.map(&.data_type), wires, pool, dictionaries, metadata_version,
+            legacy_codec, big_endian?(schema), projection
+          )
+          begin
+            decoded = schema.is_a?(WireSchema) ? schema.written : schema
+            Arrow::RecordBatch.new(projection.try(&.schema) || decoded, cols, row_count.to_i32)
+          rescue ex
+            cols.each(&.release)
+            raise ex
+          end
+        end
+      end
+
+      private def big_endian?(schema : Arrow::Schema) : Bool
+        schema.is_a?(WireSchema) && schema.big_endian?
+      end
+
+      private def decode_columns(
+        rb_table : FlatBuffers::Table,
+        body : Body,
+        types : Array(Arrow::DataType),
+        wires : Array(WireField)?,
+        pool : Arrow::MemoryPool,
+        dictionaries : DictionaryStore?,
+        metadata_version : Int16,
+        legacy_codec : Int8?,
+        big_endian : Bool,
+        projection : Projection? = nil,
+      ) : Array(Arrow::ColumnArray)
+        nodes_pos, nodes_len = rb_table.vector_info(1, elem_size: 16) || {0, 0}
+        bufs_pos, bufs_len = rb_table.vector_info(2, elem_size: 16) || {0, 0}
+        var_pos, var_len = rb_table.vector_info(4, elem_size: 8) || {0, 0}
+
+        plain_metas : Array(BufferMeta)? = nil
+        plain_body : Arrow::AlignedBuffer? = nil
+        legacy_validity = metadata_version < METADATA_VERSION_V5
+        cols = [] of Arrow::ColumnArray
+        begin
+          positions = nil
+          if projection && (layouts = wires)
+            variadic_counts = MetadataCodec.parse_variadic_buffer_counts(rb_table)
+            positions = ColumnPositions.of(types, layouts, variadic_counts, bufs_len, legacy_validity)
+          end
+          codec = legacy_codec
+          if compression = rb_table.get_table(3)
+            method = compression.get_i8(1, 0_i8)
+            raise UnsupportedError.new("Unsupported Arrow IPC body compression method #{method}") unless method == 0
+            codec = compression.get_i8(0, BodyDecompressor::LZ4_FRAME)
+          end
+          if codec
+            metas = needed_buffers(MetadataCodec.parse_record_batch_meta(rb_table)[2], positions, projection)
+            plain_body, plain_metas = BodyDecompressor.decompress(body, metas, codec, pool)
+            body = Body.new(plain_body)
+          end
+          if big_endian && wires
+            metas = plain_metas || needed_buffers(MetadataCodec.parse_record_batch_meta(rb_table)[2], positions, projection)
+            swapped, plain_metas = ByteOrder.to_little_endian(
+              body, metas, types, wires, MetadataCodec.parse_variadic_buffer_counts(rb_table), legacy_validity, pool
+            )
+            plain_body.try(&.release)
+            plain_body = swapped
+            body = Body.new(swapped)
+          end
+
+          cursor = TableDecodeCursor.new(rb_table, nodes_pos, nodes_len, bufs_pos, bufs_len, var_pos, var_len, plain_metas, dictionaries, legacy_validity)
+          if projection && positions
+            return projection.collect do |i|
+              cursor.move_to(positions[i])
+              decode_checked_column(types[i], wires.try(&.[i]), pointerof(cursor), body, pool)
+            end
+          end
+          types.each_with_index do |dt, i|
+            cols << decode_checked_column(dt, wires.try(&.[i]), pointerof(cursor), body, pool)
+          end
+          return cols unless projection
+          # Without the layout of a parsed schema, only decoding a column tells where it ends.
+          projected = projection.columns.map { |i| cols[i].retain }
           cols.each(&.release)
-          raise Error.new(ex.message, cause: ex)
+          projected
         rescue ex
           cols.each(&.release)
           raise ex
+        ensure
+          plain_body.try(&.release)
         end
-      rescue ex : ::FlatBuffers::Error
-        raise Error.new(ex.message, cause: ex)
+      end
+
+      private def decode_checked_column(
+        dt : Arrow::DataType,
+        wire : WireField?,
+        cursor : Pointer(TableDecodeCursor),
+        body : Body,
+        pool : Arrow::MemoryPool,
+      ) : Arrow::ColumnArray
+        column = decode_column(dt, wire, cursor, body, pool)
+        # The other layouts are checked while they are decoded.
+        return column unless checked_afterwards?(dt)
+        begin
+          column.validate!
+          column
+        rescue ex
+          column.release
+          raise ex
+        end
+      end
+
+      # Returns `metas` with the buffers of columns that are not projected made empty.
+      private def needed_buffers(
+        metas : Array(BufferMeta),
+        positions : Array(ColumnPositions::Position)?,
+        projection : Projection?,
+      ) : Array(BufferMeta)
+        return metas unless positions && projection
+        needed = Array(BufferMeta).new(metas.size, BufferMeta.new(0_i64, 0_i64))
+        projection.columns.each do |i|
+          (positions[i].buffer...Math.min(positions[i + 1].buffer, metas.size)).each { |k| needed[k] = metas[k] }
+        end
+        needed
       end
 
       # Stack-allocated zero-GC-allocation cursor reading FieldNodes, BufferMetas,
@@ -2486,6 +2616,12 @@ module Arrow
         @bufs_len : Int32
         @var_pos : Int32
         @var_len : Int32
+        @plain_metas : Array(BufferMeta)?
+        # Values of dictionary-encoded columns, if the reader collected any.
+        getter dictionaries : DictionaryStore?
+        # Whether unions and run-end encoded columns have a validity buffer, as before
+        # metadata version 5.
+        getter? validity_everywhere : Bool
         @node_idx : Int32 = 0
         @buf_idx : Int32 = 0
         @var_idx : Int32 = 0
@@ -2498,7 +2634,16 @@ module Arrow
           @bufs_len : Int32,
           @var_pos : Int32,
           @var_len : Int32,
+          @plain_metas : Array(BufferMeta)?,
+          @dictionaries : DictionaryStore?,
+          @validity_everywhere : Bool,
         )
+        end
+
+        def move_to(position : ColumnPositions::Position) : Nil
+          @node_idx = position.node
+          @buf_idx = position.buffer
+          @var_idx = position.variadic
         end
 
         @[AlwaysInline]
@@ -2531,8 +2676,12 @@ module Arrow
           if @buf_idx >= @bufs_len
             raise Error.new("Arrow IPC RecordBatch missing Buffer at index #{@buf_idx}")
           end
-          pos = @bufs_pos + @buf_idx * 16
+          idx = @buf_idx
           @buf_idx += 1
+          if metas = @plain_metas
+            return metas[idx]
+          end
+          pos = @bufs_pos + idx * 16
           BufferMeta.new(@table.read_i64(pos), @table.read_i64(pos + 8))
         end
       end
@@ -2545,281 +2694,6 @@ module Arrow
           total += n
         end
         total
-      end
-
-      private def push_segment(
-        seg : BodySegment,
-        buffers : Array(BufferMeta),
-        segments : Array(BodySegment),
-        body_offset : Int64,
-      ) : Int64
-        sz = seg.byte_length
-        buffers << BufferMeta.new(body_offset, sz)
-        if sz > 0_i64
-          segments << seg
-          body_offset + IPC.align8(sz)
-        else
-          body_offset
-        end
-      end
-
-      private def push_raw_buffer(
-        bytes : Bytes,
-        buffers : Array(BufferMeta),
-        segments : Array(BodySegment),
-        body_offset : Int64,
-      ) : Int64
-        buffers << BufferMeta.new(body_offset, bytes.size.to_i64)
-        if bytes.size > 0
-          segments << BodySegment.raw(bytes)
-          body_offset + IPC.align8(bytes.size.to_i64)
-        else
-          body_offset
-        end
-      end
-
-      private def extract_bitmap_bytes(
-        bm : Arrow::ValidityBitmap,
-        temp_buffers : Array(Arrow::AlignedBuffer),
-        pool : Arrow::MemoryPool,
-      ) : Bytes
-        byte_len = Arrow::ValidityBitmap.bytes_for_bits(bm.length)
-        return Bytes.empty if byte_len == 0
-
-        bit_off = bm.bit_offset
-        if (bit_off & 7) == 0
-          Bytes.new(bm.buffer.data_ptr + (bit_off >> 3), byte_len)
-        else
-          buf = Arrow::AlignedBuffer.allocate(byte_len.to_i64, pool: pool, zero: false)
-          temp_buffers << buf
-          src_byte_off = bit_off >> 3
-          src_total_bytes = Arrow::ValidityBitmap.bytes_for_bits(bit_off + bm.length)
-          src = bm.buffer.data_ptr + src_byte_off
-          dst = buf.data_ptr
-          shift = bit_off & 7
-          inv_shift = 8 - shift
-
-          i = 0
-          while i < byte_len
-            lo = src[i] >> shift
-            hi = (src_byte_off + i + 1 < src_total_bytes) ? (src[i + 1] << inv_shift) : 0_u8
-            dst[i] = lo | hi
-            i += 1
-          end
-
-          rem = bm.length & 7
-          if rem > 0
-            dst[byte_len - 1] &= ((1_u8 << rem) - 1_u8)
-          end
-          buf.to_slice
-        end
-      end
-
-      private def push_validity(
-        col : Arrow::ColumnArray,
-        buffers : Array(BufferMeta),
-        segments : Array(BodySegment),
-        body_offset : Int64,
-        temp_buffers : Array(Arrow::AlignedBuffer),
-        pool : Arrow::MemoryPool,
-      ) : Int64
-        if (v = col.validity) && col.null_count > 0
-          push_raw_buffer(extract_bitmap_bytes(v, temp_buffers, pool), buffers, segments, body_offset)
-        else
-          push_raw_buffer(Bytes.empty, buffers, segments, body_offset)
-        end
-      end
-
-      private def plan_list_or_map(
-        col : Arrow::ListArray | Arrow::MapArray,
-        child_col : Arrow::ColumnArray,
-        nodes : Array(FieldNode),
-        buffers : Array(BufferMeta),
-        segments : Array(BodySegment),
-        body_offset : Int64,
-        temp_arrays : Array(Arrow::ColumnArray),
-        temp_buffers : Array(Arrow::AlignedBuffer),
-        pool : Arrow::MemoryPool,
-      ) : Int64
-        nodes << FieldNode.new(col.length.to_i64, col.null_count.to_i64)
-        body_offset = push_validity(col, buffers, segments, body_offset, temp_buffers, pool)
-
-        src_offsets = col.offsets_ptr
-        base = col.length > 0 ? src_offsets[0] : 0_i32
-        end_idx = col.length > 0 ? src_offsets[col.length] : 0_i32
-
-        if base == 0
-          off_bytes = Bytes.new(src_offsets.as(Pointer(UInt8)), (col.length + 1) * 4)
-          body_offset = push_raw_buffer(off_bytes, buffers, segments, body_offset)
-        else
-          body_offset = push_segment(
-            BodySegment.list_offsets(src_offsets, col.length, base),
-            buffers,
-            segments,
-            body_offset,
-          )
-        end
-
-        child = if base == 0 && end_idx == child_col.length
-                  child_col
-                else
-                  sliced = child_col.slice(base, end_idx - base)
-                  temp_arrays << sliced
-                  sliced
-                end
-
-        plan_column(child, nodes, buffers, segments, body_offset, temp_arrays, temp_buffers, pool)
-      end
-
-      private def plan_column(
-        col : Arrow::ColumnArray,
-        nodes : Array(FieldNode),
-        buffers : Array(BufferMeta),
-        segments : Array(BodySegment),
-        body_offset : Int64,
-        temp_arrays : Array(Arrow::ColumnArray),
-        temp_buffers : Array(Arrow::AlignedBuffer),
-        pool : Arrow::MemoryPool,
-      ) : Int64
-        if col.is_a?(Arrow::ConstantArray)
-          mat = materialize_constant(col, pool)
-          temp_arrays << mat
-          return plan_column(mat, nodes, buffers, segments, body_offset, temp_arrays, temp_buffers, pool)
-        end
-
-        case col
-        when Arrow::BooleanArray
-          nodes << FieldNode.new(col.length.to_i64, col.null_count.to_i64)
-          body_offset = push_validity(col, buffers, segments, body_offset, temp_buffers, pool)
-          push_raw_buffer(extract_bitmap_bytes(col.values, temp_buffers, pool), buffers, segments, body_offset)
-        when Arrow::Int8Array
-          plan_primitive(col, nodes, buffers, segments, body_offset, temp_buffers, pool)
-        when Arrow::Int16Array
-          plan_primitive(col, nodes, buffers, segments, body_offset, temp_buffers, pool)
-        when Arrow::Int32Array
-          plan_primitive(col, nodes, buffers, segments, body_offset, temp_buffers, pool)
-        when Arrow::Int64Array
-          plan_primitive(col, nodes, buffers, segments, body_offset, temp_buffers, pool)
-        when Arrow::UInt8Array
-          plan_primitive(col, nodes, buffers, segments, body_offset, temp_buffers, pool)
-        when Arrow::UInt16Array
-          plan_primitive(col, nodes, buffers, segments, body_offset, temp_buffers, pool)
-        when Arrow::UInt32Array
-          plan_primitive(col, nodes, buffers, segments, body_offset, temp_buffers, pool)
-        when Arrow::UInt64Array
-          plan_primitive(col, nodes, buffers, segments, body_offset, temp_buffers, pool)
-        when Arrow::Float32Array
-          plan_primitive(col, nodes, buffers, segments, body_offset, temp_buffers, pool)
-        when Arrow::Float64Array
-          plan_primitive(col, nodes, buffers, segments, body_offset, temp_buffers, pool)
-        when Arrow::Utf8ViewArray, Arrow::BinaryViewArray
-          plan_utf8_as_arrow_utf8(col, nodes, buffers, segments, body_offset, temp_buffers, pool)
-        when Arrow::ListArray
-          plan_list_or_map(col, col.values, nodes, buffers, segments, body_offset, temp_arrays, temp_buffers, pool)
-        when Arrow::MapArray
-          plan_list_or_map(col, col.entries, nodes, buffers, segments, body_offset, temp_arrays, temp_buffers, pool)
-        when Arrow::StructArray
-          nodes << FieldNode.new(col.length.to_i64, col.null_count.to_i64)
-          body_offset = push_validity(col, buffers, segments, body_offset, temp_buffers, pool)
-          col.children.each do |child|
-            body_offset = plan_column(child, nodes, buffers, segments, body_offset, temp_arrays, temp_buffers, pool)
-          end
-          body_offset
-        when Arrow::NullColumnArray
-          # Arrow IPC Null layout: 1 FieldNode, 0 Buffers.
-          nodes << FieldNode.new(col.length.to_i64, col.length.to_i64)
-          body_offset
-        when Arrow::Decimal128Array
-          nodes << FieldNode.new(col.length.to_i64, col.null_count.to_i64)
-          body_offset = push_validity(col, buffers, segments, body_offset, temp_buffers, pool)
-          byte_len = col.length * 16
-          val_bytes = byte_len > 0 ? Bytes.new(col.values.data_ptr, byte_len) : Bytes.empty
-          push_raw_buffer(val_bytes, buffers, segments, body_offset)
-        when Arrow::DictionaryArray
-          mat = if col.values.is_a?(Arrow::Utf8ViewArray)
-                  col.decode_utf8(pool)
-                elsif col.values.length == 0
-                  build_null_array(col.data_type.dict_value_type, col.length, pool)
-                else
-                  idx_buf = Arrow::AlignedBuffer.allocate(col.length.to_i64 * 4_i64, pool: pool, zero: false)
-                  idx_ptr = idx_buf.as_ptr(UInt32)
-                  col.length.times do |i|
-                    idx_ptr[i] = col.null?(i) ? 0_u32 : col.key_at(i).to_u32
-                  end
-                  sel = Arrow::SelectionVector.new(idx_buf, col.length)
-                  begin
-                    Arrow::Kernels.take(col.values, sel, pool)
-                  ensure
-                    sel.release
-                  end
-                end
-          temp_arrays << mat
-          plan_column(mat, nodes, buffers, segments, body_offset, temp_arrays, temp_buffers, pool)
-        else
-          raise UnsupportedError.new("Arrow IPC cannot encode column array type #{col.class}")
-        end
-      end
-
-      private def build_null_array(dt : Arrow::DataType, len : Int32, pool : Arrow::MemoryPool) : Arrow::ColumnArray
-        return Arrow.empty_array(dt, pool) if len == 0
-        bm = Arrow::ValidityBitmap.new_filled(len, false, pool: pool)
-        begin
-          case dt.kind
-          when .null?
-            bm.release
-            Arrow::NullColumnArray.new(len)
-          when .boolean?
-            vals = Arrow::ValidityBitmap.new_filled(len, false, pool: pool)
-            Arrow::BooleanArray.new(vals, bm, len)
-          when .int8?
-            Arrow::PrimitiveArray(Int8).new(Arrow::AlignedBuffer.allocate(len.to_i64, pool: pool, zero: true), len, bm, dt)
-          when .int16?
-            Arrow::PrimitiveArray(Int16).new(Arrow::AlignedBuffer.allocate(len.to_i64 * 2, pool: pool, zero: true), len, bm, dt)
-          when .int32?, .date32?
-            Arrow::PrimitiveArray(Int32).new(Arrow::AlignedBuffer.allocate(len.to_i64 * 4, pool: pool, zero: true), len, bm, dt)
-          when .int64?, .timestamp?, .duration?
-            Arrow::PrimitiveArray(Int64).new(Arrow::AlignedBuffer.allocate(len.to_i64 * 8, pool: pool, zero: true), len, bm, dt)
-          when .uint8?
-            Arrow::PrimitiveArray(UInt8).new(Arrow::AlignedBuffer.allocate(len.to_i64, pool: pool, zero: true), len, bm, dt)
-          when .uint16?
-            Arrow::PrimitiveArray(UInt16).new(Arrow::AlignedBuffer.allocate(len.to_i64 * 2, pool: pool, zero: true), len, bm, dt)
-          when .uint32?
-            Arrow::PrimitiveArray(UInt32).new(Arrow::AlignedBuffer.allocate(len.to_i64 * 4, pool: pool, zero: true), len, bm, dt)
-          when .uint64?
-            Arrow::PrimitiveArray(UInt64).new(Arrow::AlignedBuffer.allocate(len.to_i64 * 8, pool: pool, zero: true), len, bm, dt)
-          when .float32?
-            Arrow::PrimitiveArray(Float32).new(Arrow::AlignedBuffer.allocate(len.to_i64 * 4, pool: pool, zero: true), len, bm, dt)
-          when .float64?
-            Arrow::PrimitiveArray(Float64).new(Arrow::AlignedBuffer.allocate(len.to_i64 * 8, pool: pool, zero: true), len, bm, dt)
-          when .utf8_view?
-            Arrow::Utf8ViewArray.new(Arrow::AlignedBuffer.allocate(len.to_i64 * 16, pool: pool, zero: true), [] of Arrow::AlignedBuffer, len, bm)
-          when .binary_view?
-            Arrow::BinaryViewArray.new(Arrow::AlignedBuffer.allocate(len.to_i64 * 16, pool: pool, zero: true), [] of Arrow::AlignedBuffer, len, bm)
-          when .decimal128?
-            Arrow::Decimal128Array.new(Arrow::AlignedBuffer.allocate(len.to_i64 * 16, pool: pool, zero: true), len, bm, dt)
-          else
-            raise UnsupportedError.new("Arrow IPC cannot construct all-null column for DataType #{dt}")
-          end
-        rescue ex
-          bm.release
-          raise ex
-        end
-      end
-
-      private def plan_primitive(
-        col : Arrow::PrimitiveArray(T),
-        nodes : Array(FieldNode),
-        buffers : Array(BufferMeta),
-        segments : Array(BodySegment),
-        body_offset : Int64,
-        temp_buffers : Array(Arrow::AlignedBuffer),
-        pool : Arrow::MemoryPool,
-      ) : Int64 forall T
-        nodes << FieldNode.new(col.length.to_i64, col.null_count.to_i64)
-        body_offset = push_validity(col, buffers, segments, body_offset, temp_buffers, pool)
-        byte_len = col.length * sizeof(T)
-        val_bytes = byte_len > 0 ? Bytes.new(col.values.data_ptr, byte_len) : Bytes.empty
-        push_raw_buffer(val_bytes, buffers, segments, body_offset)
       end
 
       @[AlwaysInline]
@@ -2838,156 +2712,6 @@ module Arrow
         end
       end
 
-      private def plan_utf8_as_arrow_utf8(
-        col : Arrow::Utf8ViewArray | Arrow::BinaryViewArray,
-        nodes : Array(FieldNode),
-        buffers : Array(BufferMeta),
-        segments : Array(BodySegment),
-        body_offset : Int64,
-        temp_buffers : Array(Arrow::AlignedBuffer),
-        pool : Arrow::MemoryPool,
-      ) : Int64
-        len = col.length
-        null_cnt = col.null_count
-        nodes << FieldNode.new(len.to_i64, null_cnt.to_i64)
-        body_offset = push_validity(col, buffers, segments, body_offset, temp_buffers, pool)
-
-        offsets_byte_len = (len.to_i64 + 1_i64) * 4_i64
-        total_data = compute_utf8_total_bytes(col)
-        if total_data > Int32::MAX.to_i64
-          raise Error.new("Arrow IPC Utf8 column data size #{total_data} exceeds 32-bit offset limit")
-        end
-
-        body_offset = push_segment(
-          BodySegment.utf8_offsets(col, offsets_byte_len),
-          buffers,
-          segments,
-          body_offset,
-        )
-        if total_data > 0_i64
-          push_segment(BodySegment.utf8_data(col, total_data), buffers, segments, body_offset)
-        else
-          push_raw_buffer(Bytes.empty, buffers, segments, body_offset)
-        end
-      end
-
-      private def materialize_constant(
-        arr : Arrow::ConstantArray,
-        pool : Arrow::MemoryPool,
-      ) : Arrow::ColumnArray
-        val = arr.value
-        len = arr.length
-        is_null = val.null?(0)
-
-        case val
-        when Arrow::BooleanArray
-          if is_null
-            vals = Arrow::ValidityBitmap.new_filled(len, false, pool: pool)
-            begin
-              bm = len > 0 ? Arrow::ValidityBitmap.new_filled(len, false, pool: pool) : nil
-              Arrow::BooleanArray.new(vals, bm, len)
-            rescue ex
-              vals.release
-              raise ex
-            end
-          else
-            vals = Arrow::ValidityBitmap.new_filled(len, val.raw_value(0), pool: pool)
-            Arrow::BooleanArray.new(vals, nil, len)
-          end
-        when Arrow::Int8Array    then materialize_const_prim(val, len, is_null, pool)
-        when Arrow::Int16Array   then materialize_const_prim(val, len, is_null, pool)
-        when Arrow::Int32Array   then materialize_const_prim(val, len, is_null, pool)
-        when Arrow::Int64Array   then materialize_const_prim(val, len, is_null, pool)
-        when Arrow::UInt8Array   then materialize_const_prim(val, len, is_null, pool)
-        when Arrow::UInt16Array  then materialize_const_prim(val, len, is_null, pool)
-        when Arrow::UInt32Array  then materialize_const_prim(val, len, is_null, pool)
-        when Arrow::UInt64Array  then materialize_const_prim(val, len, is_null, pool)
-        when Arrow::Float32Array then materialize_const_prim(val, len, is_null, pool)
-        when Arrow::Float64Array then materialize_const_prim(val, len, is_null, pool)
-        when Arrow::Utf8ViewArray
-          builder = Arrow::Utf8ViewArrayBuilder.new(len, pool: pool)
-          begin
-            if is_null
-              len.times { builder.append_null }
-            else
-              bytes = val.raw_bytes(0)
-              len.times { builder.append_bytes(bytes) }
-            end
-            builder.finish
-          rescue ex
-            builder.release
-            raise ex
-          end
-        when Arrow::BinaryViewArray
-          builder = Arrow::BinaryViewArrayBuilder.new(len, pool: pool)
-          begin
-            if is_null
-              len.times { builder.append_null }
-            else
-              bytes = val.raw_bytes(0)
-              len.times { builder.append_bytes(bytes) }
-            end
-            builder.finish
-          rescue ex
-            builder.release
-            raise ex
-          end
-        when Arrow::NullColumnArray
-          Arrow::NullColumnArray.new(len)
-        when Arrow::Decimal128Array
-          bw = 16
-          if is_null
-            buf = Arrow::AlignedBuffer.allocate(len.to_i64 * bw, pool: pool, zero: true)
-            begin
-              bm = len > 0 ? Arrow::ValidityBitmap.new_filled(len, false, pool: pool) : nil
-              Arrow::Decimal128Array.new(buf, len, bm, val.data_type)
-            rescue ex
-              buf.release
-              raise ex
-            end
-          else
-            buf = Arrow::AlignedBuffer.allocate(len.to_i64 * bw, pool: pool, zero: false)
-            src = Bytes.new(val.values.data_ptr, bw)
-            len.times { |i| src.copy_to(Bytes.new(buf.data_ptr + i * bw, bw)) }
-            Arrow::Decimal128Array.new(buf, len, nil, val.data_type)
-          end
-        else
-          raise UnsupportedError.new("Arrow IPC cannot materialize ConstantArray wrapping #{val.class}")
-        end
-      end
-
-      private def materialize_const_prim(
-        val : Arrow::PrimitiveArray(T),
-        len : Int32,
-        is_null : Bool,
-        pool : Arrow::MemoryPool,
-      ) : Arrow::PrimitiveArray(T) forall T
-        if is_null
-          buf = Arrow::AlignedBuffer.allocate(len * sizeof(T), pool: pool, zero: true)
-          begin
-            bm = Arrow::ValidityBitmap.new_filled(len, false, pool: pool)
-            Arrow::PrimitiveArray(T).new(buf, len, bm, val.data_type)
-          rescue ex
-            buf.release
-            raise ex
-          end
-        else
-          v = val.raw_value(0)
-          buf = Arrow::AlignedBuffer.allocate(len * sizeof(T), pool: pool, zero: false)
-          ptr = buf.as_ptr(T)
-          len.times { |i| ptr[i] = v }
-          Arrow::PrimitiveArray(T).new(buf, len, nil, val.data_type)
-        end
-      end
-
-      private def slice_body(body : Bytes, meta : BufferMeta) : Bytes
-        return Bytes.empty if meta.length == 0_i64
-        if meta.offset < 0_i64 || meta.length < 0_i64 || meta.offset > body.size.to_i64 || meta.length > body.size.to_i64 - meta.offset
-          raise Error.new("Arrow IPC buffer [#{meta.offset}, #{meta.offset + meta.length}) out of bounds for body size #{body.size}")
-        end
-        body[meta.offset.to_i32, meta.length.to_i32]
-      end
-
       private def validate_node_length(node : FieldNode) : Int32
         if node.length < 0_i64 || node.length > Int32::MAX.to_i64
           raise Error.new("Invalid Arrow IPC FieldNode length: #{node.length}")
@@ -2997,18 +2721,22 @@ module Arrow
 
       private def decode_validity(
         buf_meta : BufferMeta,
-        body : Bytes,
+        body : Body,
         length : Int32,
         null_count : Int64,
         pool : Arrow::MemoryPool,
       ) : Arrow::ValidityBitmap?
-        return nil if buf_meta.length == 0 || null_count == 0_i64 || length == 0
+        return nil if null_count == 0_i64 || length == 0
+        if buf_meta.length == 0
+          return nil if null_count < 0_i64
+          raise Error.new("Arrow IPC null_count is #{null_count} but the validity buffer is empty")
+        end
         raise Error.new("Invalid Arrow IPC validity length: #{length}") if length < 0
         if null_count > length.to_i64
           raise Error.new("Invalid Arrow IPC null_count #{null_count} exceeds length #{length}")
         end
 
-        raw = slice_body(body, buf_meta)
+        raw = body.slice(buf_meta)
         min_bytes = Arrow::ValidityBitmap.bytes_for_bits(length)
         if raw.size < min_bytes
           raise Error.new("Arrow IPC validity buffer too small (#{raw.size} < #{min_bytes} for length #{length})")
@@ -3016,7 +2744,7 @@ module Arrow
         words = Arrow::ValidityBitmap.words_for_bits(length)
         aligned = Arrow::AlignedBuffer.allocate(words.to_i64 * 8_i64, pool: pool, zero: true)
         begin
-          Intrinsics.memcpy(aligned.data_ptr.as(Void*), raw.to_unsafe.as(Void*), min_bytes.to_u64, false) if min_bytes > 0
+          Intrinsics.memcpy(aligned.data_ptr.as(Void*), raw.ptr.as(Void*), min_bytes.to_u64, false) if min_bytes > 0
 
           # Mask trailing bits beyond `length` so hardware popcount is exact.
           rem = length & 63
@@ -3024,16 +2752,13 @@ module Arrow
             aligned.as_ptr(UInt64)[length >> 6] &= (1_u64 << rem) - 1_u64
           end
 
-          if null_count >= 0_i64
-            Arrow::ValidityBitmap.new(aligned, 0, length, null_count.to_i32)
+          # Count the bits rather than trusting the header's null_count.
+          bm = Arrow::ValidityBitmap.new(aligned, 0, length)
+          if bm.null_count == 0
+            bm.release
+            nil
           else
-            bm = Arrow::ValidityBitmap.new(aligned, 0, length)
-            if bm.null_count == 0
-              bm.release
-              nil
-            else
-              bm
-            end
+            bm
           end
         rescue ex
           aligned.release
@@ -3041,12 +2766,19 @@ module Arrow
         end
       end
 
+      # `wire` is `nil` for schemas not parsed from IPC; offset widths and view
+      # layouts are then inferred from buffer sizes.
       private def decode_column(
         dt : Arrow::DataType,
+        wire : WireField?,
         cursor : Pointer(TableDecodeCursor),
-        body : Bytes,
+        body : Body,
         pool : Arrow::MemoryPool,
       ) : Arrow::ColumnArray
+        if wire && (id = wire.dictionary_id)
+          return decode_dictionary(dt, wire.index_type, id, cursor, body, pool)
+        end
+
         case dt.kind
         when .boolean?
           decode_boolean(cursor, body, pool)
@@ -3054,9 +2786,9 @@ module Arrow
           decode_primitive(Int8, dt, cursor, body, pool)
         when .int16?
           decode_primitive(Int16, dt, cursor, body, pool)
-        when .int32?, .date32?
+        when .int32?, .date32?, .time32?, .decimal32?
           decode_primitive(Int32, dt, cursor, body, pool)
-        when .int64?, .timestamp?, .duration?
+        when .int64?, .timestamp?, .duration?, .date64?, .time64?, .decimal64?
           decode_primitive(Int64, dt, cursor, body, pool)
         when .uint8?
           decode_primitive(UInt8, dt, cursor, body, pool)
@@ -3066,27 +2798,49 @@ module Arrow
           decode_primitive(UInt32, dt, cursor, body, pool)
         when .uint64?
           decode_primitive(UInt64, dt, cursor, body, pool)
+        when .float16?
+          decode_primitive(Arrow::Float16, dt, cursor, body, pool)
+        when .decimal256?
+          decode_primitive(Arrow::Int256, dt, cursor, body, pool)
         when .float32?
           decode_primitive(Float32, dt, cursor, body, pool)
         when .float64?
           decode_primitive(Float64, dt, cursor, body, pool)
         when .utf8_view?
-          decode_utf8_to_view(cursor, body, pool)
+          decode_utf8_to_view(wire, cursor, body, pool)
         when .binary_view?
-          decode_binary_to_view(cursor, body, pool)
+          decode_binary_to_view(wire, cursor, body, pool)
         when .null?
           node = cursor.value.next_node
-          Arrow::NullColumnArray.new(node.length.to_i32)
+          Arrow::NullColumnArray.new(validate_node_length(node))
         when .decimal128?
-          decode_decimal128(dt, cursor, body, pool)
+          decode_fixed_width(dt, 16, alignof(Int128), cursor, body, pool) do |values, len, validity|
+            Arrow::Decimal128Array.new(values, len, validity, dt)
+          end
+        when .interval?
+          decode_fixed_width(dt, dt.primitive_byte_width || 16, alignof(Int64), cursor, body, pool) do |values, len, validity|
+            Arrow::IntervalArray.new(values, len, validity, dt)
+          end
+        when .fixed_size_binary?
+          decode_fixed_width(dt, dt.fixed_byte_width, 1, cursor, body, pool) do |values, len, validity|
+            Arrow::FixedSizeBinaryArray.new(values, len, validity, dt)
+          end
+        when .fixed_size_list?
+          decode_fixed_size_list(dt, wire, cursor, body, pool)
+        when .list_view?
+          decode_list_view(dt, wire, cursor, body, pool)
+        when .union?
+          decode_union(dt, wire, cursor, body, pool)
+        when .run_end_encoded?
+          decode_run_end_encoded(dt, wire, cursor, body, pool)
         when .list?
-          decode_list(dt, cursor, body, pool)
+          decode_list(dt, wire, cursor, body, pool)
         when .struct?
-          decode_struct(dt, cursor, body, pool)
+          decode_struct(dt, wire, cursor, body, pool)
         when .map?
-          decode_map(dt, cursor, body, pool)
+          decode_map(dt, wire, cursor, body, pool)
         when .dictionary?
-          decoded = decode_column(dt.dict_value_type, cursor, body, pool)
+          decoded = decode_column(dt.dict_value_type, wire, cursor, body, pool)
           if decoded.is_a?(Arrow::Utf8ViewArray)
             begin
               Arrow::DictionaryArray.encode(decoded, pool)
@@ -3103,7 +2857,7 @@ module Arrow
 
       private def decode_boolean(
         cursor : Pointer(TableDecodeCursor),
-        body : Bytes,
+        body : Body,
         pool : Arrow::MemoryPool,
       ) : Arrow::BooleanArray
         node = cursor.value.next_node
@@ -3114,7 +2868,7 @@ module Arrow
         validity = decode_validity(val_meta, body, len, node.null_count, pool)
         val_buf : Arrow::AlignedBuffer? = nil
         begin
-          raw = slice_body(body, data_meta)
+          raw = body.slice(data_meta)
           min_bytes = Arrow::ValidityBitmap.bytes_for_bits(len)
           if len > 0 && raw.size < min_bytes
             raise Error.new("Arrow IPC boolean buffer too small (#{raw.size} < #{min_bytes} for length #{len})")
@@ -3122,7 +2876,7 @@ module Arrow
           words = Arrow::ValidityBitmap.words_for_bits(len)
           vb = Arrow::AlignedBuffer.allocate(words.to_i64 * 8_i64, pool: pool, zero: true)
           val_buf = vb
-          Intrinsics.memcpy(vb.data_ptr.as(Void*), raw.to_unsafe.as(Void*), min_bytes.to_u64, false) if min_bytes > 0
+          Intrinsics.memcpy(vb.data_ptr.as(Void*), raw.ptr.as(Void*), min_bytes.to_u64, false) if min_bytes > 0
 
           rem = len & 63
           if rem > 0
@@ -3141,7 +2895,7 @@ module Arrow
         type : T.class,
         dt : Arrow::DataType,
         cursor : Pointer(TableDecodeCursor),
-        body : Bytes,
+        body : Body,
         pool : Arrow::MemoryPool,
       ) : Arrow::PrimitiveArray(T) forall T
         node = cursor.value.next_node
@@ -3152,14 +2906,13 @@ module Arrow
         validity = decode_validity(val_meta, body, len, node.null_count, pool)
         val_buf : Arrow::AlignedBuffer? = nil
         begin
-          raw = slice_body(body, data_meta)
+          raw = body.slice(data_meta)
           needed = len.to_i64 * sizeof(T).to_i64
-          if needed > raw.size.to_i64
+          if needed > raw.size
             raise Error.new("Arrow IPC primitive buffer too small (#{raw.size} < #{needed} for length #{len})")
           end
-          vb = Arrow::AlignedBuffer.allocate(needed, pool: pool, zero: false)
+          vb = raw.to_buffer(needed, alignof(T), pool)
           val_buf = vb
-          Intrinsics.memcpy(vb.data_ptr.as(Void*), raw.to_unsafe.as(Void*), needed.to_u64, false) if needed > 0_i64
           Arrow::PrimitiveArray(T).new(vb, len, validity, dt)
         rescue ex
           val_buf.try(&.release)
@@ -3168,80 +2921,30 @@ module Arrow
         end
       end
 
-      @[AlwaysInline]
-      private def read_le_i32(ptr : Pointer(UInt8), byte_offset : Int32) : Int32
-        {% unless flag?(:big_endian) %}
-          val = 0_i32
-          Intrinsics.memcpy(pointerof(val).as(Void*), (ptr + byte_offset).as(Void*), 4_u64, false)
-          val
-        {% else %}
-          IO::ByteFormat::LittleEndian.decode(Int32, Bytes.new(ptr + byte_offset, 4))
-        {% end %}
-      end
-
-      @[AlwaysInline]
-      private def read_le_i64(ptr : Pointer(UInt8), byte_offset : Int32) : Int64
-        {% unless flag?(:big_endian) %}
-          val = 0_i64
-          Intrinsics.memcpy(pointerof(val).as(Void*), (ptr + byte_offset).as(Void*), 8_u64, false)
-          val
-        {% else %}
-          IO::ByteFormat::LittleEndian.decode(Int64, Bytes.new(ptr + byte_offset, 8))
-        {% end %}
-      end
-
-      @[AlwaysInline]
-      private def read_u32_unaligned(ptr : Pointer(UInt8)) : UInt32
-        val = 0_u32
-        Intrinsics.memcpy(pointerof(val).as(Void*), ptr.as(Void*), 4_u64, false)
-        val
-      end
-
-      # Writes an inline `StringView` (`0 <= slen <= 12`) directly into `v_ptr`
-      # without calling libc `memcpy`, preserving exact zero-padding in unused inline bytes.
-      @[AlwaysInline]
-      private def write_inline_view(
-        v_ptr : Pointer(Arrow::StringView),
-        src : Pointer(UInt8),
-        slen : Int32,
-      ) : Nil
-        v_ptr.value = Arrow::StringView.new(slen, 0_u32, 0, 0)
-        return if slen == 0
-        dst = v_ptr.as(Pointer(UInt8)) + 4
-        if slen >= 8
-          Intrinsics.memcpy(dst.as(Void*), src.as(Void*), 8_u64, false)
-          Intrinsics.memcpy((dst + slen - 4).as(Void*), (src + slen - 4).as(Void*), 4_u64, false)
-        elsif slen >= 4
-          Intrinsics.memcpy(dst.as(Void*), src.as(Void*), 4_u64, false)
-          Intrinsics.memcpy((dst + slen - 4).as(Void*), (src + slen - 4).as(Void*), 4_u64, false)
-        else
-          dst[0] = src[0]
-          dst[1] = src[1] if slen >= 2
-          dst[2] = src[2] if slen == 3
-        end
-      end
-
       private def decode_utf8_to_view(
+        wire : WireField?,
         cursor : Pointer(TableDecodeCursor),
-        body : Bytes,
+        body : Body,
         pool : Arrow::MemoryPool,
       ) : Arrow::Utf8ViewArray
-        views_buf, data_bufs, len, validity = decode_var_bytes_buffers(cursor, body, pool)
+        views_buf, data_bufs, len, validity = decode_var_bytes_buffers(wire, cursor, body, pool)
         Arrow::Utf8ViewArray.new(views_buf, data_bufs, len, validity)
       end
 
       private def decode_binary_to_view(
+        wire : WireField?,
         cursor : Pointer(TableDecodeCursor),
-        body : Bytes,
+        body : Body,
         pool : Arrow::MemoryPool,
       ) : Arrow::BinaryViewArray
-        views_buf, data_bufs, len, validity = decode_var_bytes_buffers(cursor, body, pool)
+        views_buf, data_bufs, len, validity = decode_var_bytes_buffers(wire, cursor, body, pool)
         Arrow::BinaryViewArray.new(views_buf, data_bufs, len, validity)
       end
 
       private def decode_var_bytes_buffers(
+        wire : WireField?,
         cursor : Pointer(TableDecodeCursor),
-        body : Bytes,
+        body : Body,
         pool : Arrow::MemoryPool,
       ) : {Arrow::AlignedBuffer, Array(Arrow::AlignedBuffer), Int32, Arrow::ValidityBitmap?}
         node = cursor.value.next_node
@@ -3251,193 +2954,61 @@ module Arrow
 
         # Native Arrow Utf8View / BinaryView layout (variadicBufferCounts present):
         # [validity, views (len * 16 bytes), data_buf_0, ..., data_buf_(n-1)]
-        if cursor.value.has_variadic? && (len == 0 ? second_meta.length == 0_i64 : second_meta.length == len.to_i64 * 16_i64)
+        is_view = if wire
+                    wire.layout.view?
+                  else
+                    cursor.value.has_variadic? && (len == 0 ? second_meta.length == 0_i64 : second_meta.length == len.to_i64 * 16_i64)
+                  end
+        if is_view
           return decode_native_view_buffers(node, val_meta, second_meta, len, cursor, body, pool)
         end
 
         data_meta = cursor.value.next_buffer
-        off_bytes = slice_body(body, second_meta)
-        data_bytes = slice_body(body, data_meta)
+        offsets = body.slice(second_meta)
+        data = body.slice(data_meta)
 
         if len == 0
           empty_views = Arrow::AlignedBuffer.allocate(0_i64, pool: pool, zero: false)
           return {empty_views, [] of Arrow::AlignedBuffer, 0, nil}
         end
 
-        if off_bytes.size.to_i64 < (len.to_i64 + 1_i64) * 4_i64
-          raise Error.new("Arrow IPC Utf8 offsets buffer too small (#{off_bytes.size} for length #{len})")
+        large = wire ? wire.layout.large? : offsets.size == (len.to_i64 + 1_i64) * 8_i64
+        if offsets.size < (len.to_i64 + 1_i64) * (large ? 8_i64 : 4_i64)
+          raise Error.new("Arrow IPC Utf8 offsets buffer too small (#{offsets.size} for length #{len})")
         end
-        is_large_offsets = off_bytes.size.to_i64 == (len.to_i64 + 1_i64) * 8_i64
 
         validity = decode_validity(val_meta, body, len, node.null_count, pool)
         views_buf : Arrow::AlignedBuffer? = nil
-        data_buf : Arrow::AlignedBuffer? = nil
-
         begin
           vb = Arrow::AlignedBuffer.allocate(len.to_i64 * 16_i64, pool: pool, zero: false)
           views_buf = vb
-          views_ptr = vb.as_ptr(Arrow::StringView)
-          off_ptr = off_bytes.to_unsafe
-          data_ptr = data_bytes.to_unsafe
-          data_size = data_bytes.size
-          data_size_u32 = data_size.to_u32
-          has_outline = false
-
-          if !is_large_offsets
-            if validity.nil?
-              # Fast non-null 32-bit Arrow Utf8 / Binary path:
-              # Roll start offset `s = e` (1 load per row), write views directly into `vb`.
-              s = read_le_i32(off_ptr, 0)
-              i = 0
-              while i < len
-                e = read_le_i32(off_ptr, (i + 1) * 4)
-                if s.to_u32! > e.to_u32! || e.to_u32! > data_size_u32
-                  raise Error.new("Arrow IPC Utf8 offsets [#{s}, #{e}) out of bounds for data size #{data_size}")
-                end
-                slen = e - s
-                v_ptr = views_ptr + i
-                if slen <= Arrow::StringView::INLINE_MAX_LEN
-                  write_inline_view(v_ptr, data_ptr + s, slen)
-                else
-                  has_outline = true
-                  prefix = read_u32_unaligned(data_ptr + s)
-                  v_ptr.value = Arrow::StringView.new(slen, prefix, 0, s)
-                end
-                s = e
-                i += 1
-              end
-            else
-              # Nullable 32-bit Arrow Utf8 / Binary path (`validity.bit_offset == 0`):
-              # Word-at-a-time validity dispatch with rolling `s = e`.
-              val_ptr = validity.buffer.data_ptr
-              words_ptr = val_ptr.as(Pointer(UInt64))
-              full_words = len >> 6
-              s = read_le_i32(off_ptr, 0)
-              w = 0
-              while w < full_words
-                word = words_ptr[w]
-                base = w << 6
-                if word == UInt64::MAX
-                  k = 0
-                  while k < 64
-                    idx = base + k
-                    e = read_le_i32(off_ptr, (idx + 1) * 4)
-                    if s.to_u32! > e.to_u32! || e.to_u32! > data_size_u32
-                      raise Error.new("Arrow IPC Utf8 offsets [#{s}, #{e}) out of bounds for data size #{data_size}")
-                    end
-                    slen = e - s
-                    v_ptr = views_ptr + idx
-                    if slen <= Arrow::StringView::INLINE_MAX_LEN
-                      write_inline_view(v_ptr, data_ptr + s, slen)
-                    else
-                      has_outline = true
-                      prefix = read_u32_unaligned(data_ptr + s)
-                      v_ptr.value = Arrow::StringView.new(slen, prefix, 0, s)
-                    end
-                    s = e
-                    k += 1
-                  end
-                elsif word == 0_u64
-                  Intrinsics.memset((views_ptr + base).as(Void*), 0_u8, 64_u64 * 16_u64, false)
-                  s = read_le_i32(off_ptr, (base + 64) * 4)
-                else
-                  k = 0
-                  while k < 64
-                    idx = base + k
-                    e = read_le_i32(off_ptr, (idx + 1) * 4)
-                    if (word & 1_u64) != 0_u64
-                      if s.to_u32! > e.to_u32! || e.to_u32! > data_size_u32
-                        raise Error.new("Arrow IPC Utf8 offsets [#{s}, #{e}) out of bounds for data size #{data_size}")
-                      end
-                      slen = e - s
-                      v_ptr = views_ptr + idx
-                      if slen <= Arrow::StringView::INLINE_MAX_LEN
-                        write_inline_view(v_ptr, data_ptr + s, slen)
+          views = vb.as_ptr(Arrow::StringView)
+          data_bufs = if large
+                        ViewBuilder(Int64).new(offsets.ptr, data, len, validity, views).build(pool)
                       else
-                        has_outline = true
-                        prefix = read_u32_unaligned(data_ptr + s)
-                        v_ptr.value = Arrow::StringView.new(slen, prefix, 0, s)
+                        ViewBuilder(Int32).new(offsets.ptr, data, len, validity, views).build(pool)
                       end
-                    else
-                      views_ptr[idx] = Arrow::StringView.new
-                    end
-                    s = e
-                    word >>= 1
-                    k += 1
-                  end
-                end
-                w += 1
-              end
-
-              i = full_words << 6
-              while i < len
-                e = read_le_i32(off_ptr, (i + 1) * 4)
-                if ((val_ptr[i >> 3] >> (i & 7)) & 1_u8) != 0_u8
-                  if s.to_u32! > e.to_u32! || e.to_u32! > data_size_u32
-                    raise Error.new("Arrow IPC Utf8 offsets [#{s}, #{e}) out of bounds for data size #{data_size}")
-                  end
-                  slen = e - s
-                  v_ptr = views_ptr + i
-                  if slen <= Arrow::StringView::INLINE_MAX_LEN
-                    write_inline_view(v_ptr, data_ptr + s, slen)
-                  else
-                    has_outline = true
-                    prefix = read_u32_unaligned(data_ptr + s)
-                    v_ptr.value = Arrow::StringView.new(slen, prefix, 0, s)
-                  end
-                else
-                  views_ptr[i] = Arrow::StringView.new
-                end
-                s = e
-                i += 1
-              end
-            end
-          else
-            # 64-bit Arrow LargeUtf8 / LargeBinary path.
-            val_ptr = validity ? validity.buffer.data_ptr : Pointer(UInt8).null
-            data_size_i64 = data_size.to_i64
-            i = 0
-            while i < len
-              if val_ptr.null? || ((val_ptr[i >> 3] >> (i & 7)) & 1_u8) != 0_u8
-                s64 = read_le_i64(off_ptr, i * 8)
-                e64 = read_le_i64(off_ptr, (i + 1) * 8)
-                if s64 < 0_i64 || e64 < s64 || e64 > data_size_i64
-                  raise Error.new("Arrow IPC Utf8 offsets [#{s64}, #{e64}) out of bounds for data size #{data_size}")
-                end
-                s = s64.to_i32
-                slen = (e64 - s64).to_i32
-                v_ptr = views_ptr + i
-                if slen <= Arrow::StringView::INLINE_MAX_LEN
-                  write_inline_view(v_ptr, data_ptr + s, slen)
-                else
-                  has_outline = true
-                  prefix = read_u32_unaligned(data_ptr + s)
-                  v_ptr.value = Arrow::StringView.new(slen, prefix, 0, s)
-                end
-              else
-                views_ptr[i] = Arrow::StringView.new
-              end
-              i += 1
-            end
-          end
-
-          # Copy the contiguous Arrow data buffer ONCE only if at least one out-of-line (> 12B) value exists.
-          data_bufs = if has_outline
-                        db = Arrow::AlignedBuffer.allocate(data_size.to_i64, pool: pool, zero: false)
-                        data_buf = db
-                        Intrinsics.memcpy(db.data_ptr.as(Void*), data_ptr.as(Void*), data_size.to_u64, false) if data_size > 0
-                        [db]
-                      else
-                        [] of Arrow::AlignedBuffer
-                      end
-
           {vb, data_bufs, len, validity}
         rescue ex
-          data_buf.try(&.release)
           views_buf.try(&.release)
           validity.try(&.release)
           raise ex
         end
+      ensure
+        Arrow.keep_alive(vb)
+      end
+
+      # Checks views, and clears those of null rows.
+      private def check_views(views : Pointer(Arrow::StringView), length : Int32, buffers : Array(Arrow::AlignedBuffer), validity : Arrow::ValidityBitmap?) : Nil
+        Arrow::ViewCheck.copy_valid(views, views, length, validity) if validity
+        data = buffers.map(&.data_ptr)
+        sizes = buffers.map(&.byte_length)
+        check = Arrow::ViewCheck.new(data.to_unsafe, sizes.to_unsafe, buffers.size)
+        if row = check.first_invalid(views, length)
+          raise Error.new("Arrow IPC Utf8View at row #{row} #{check.problem(views + row)}")
+        end
+      ensure
+        Arrow.keep_alive(buffers)
       end
 
       private def decode_native_view_buffers(
@@ -3446,7 +3017,7 @@ module Arrow
         views_meta : BufferMeta,
         len : Int32,
         cursor : Pointer(TableDecodeCursor),
-        body : Bytes,
+        body : Body,
         pool : Arrow::MemoryPool,
       ) : {Arrow::AlignedBuffer, Array(Arrow::AlignedBuffer), Int32, Arrow::ValidityBitmap?}
         n_variadic = cursor.value.next_variadic
@@ -3462,44 +3033,23 @@ module Arrow
           validity = decode_validity(val_meta, body, len, node.null_count, pool)
 
           views_bytes_needed = len.to_i64 * 16_i64
-          views_raw = slice_body(body, views_meta)
-          if views_raw.size.to_i64 < views_bytes_needed
+          views_raw = body.slice(views_meta)
+          if views_raw.size < views_bytes_needed
             raise Error.new("Arrow IPC Utf8View views buffer too small (#{views_raw.size} < #{views_bytes_needed})")
           end
-          vb = Arrow::AlignedBuffer.allocate(views_bytes_needed, pool: pool, zero: false)
+          # Null slots are cleared below. The same bytes may back another column of a
+          # hostile body, so do that in a private copy.
+          source = validity ? Body.new(views_raw.ptr, views_raw.size) : views_raw
+          vb = source.to_buffer(views_bytes_needed, alignof(Arrow::StringView), pool)
           views_buf = vb
-          Intrinsics.memcpy(vb.data_ptr.as(Void*), views_raw.to_unsafe.as(Void*), views_bytes_needed.to_u64, false) if views_bytes_needed > 0_i64
 
           n_variadic.to_i32.times do
             dm = cursor.value.next_buffer
-            raw = slice_body(body, dm)
-            ab = Arrow::AlignedBuffer.allocate(raw.size.to_i64, pool: pool, zero: false)
-            Intrinsics.memcpy(ab.data_ptr.as(Void*), raw.to_unsafe.as(Void*), raw.size.to_u64, false) if raw.size > 0
-            data_bufs << ab
+            raw = body.slice(dm)
+            data_bufs << raw.to_buffer(raw.size, 1, pool)
           end
 
-          # Validate out-of-line view pointers against data buffer bounds.
-          vptr = vb.as_ptr(Arrow::StringView)
-          n_data = data_bufs.size
-          db_raw = data_bufs.to_unsafe
-          val_ptr = validity ? validity.buffer.data_ptr : Pointer(UInt8).null
-          i = 0
-          while i < len
-            if val_ptr.null? || ((val_ptr[i >> 3] >> (i & 7)) & 1_u8) != 0_u8
-              v = vptr[i]
-              if v.length < 0
-                raise Error.new("Arrow IPC Utf8View negative string length #{v.length} at row #{i}")
-              end
-              unless v.inline?
-                bi = v.buffer_index
-                off = v.buffer_offset
-                if bi < 0 || bi >= n_data || off < 0 || off.to_i64 + v.length.to_i64 > db_raw[bi].byte_length
-                  raise Error.new("Arrow IPC Utf8View out-of-bounds view (buf=#{bi}, off=#{off}, len=#{v.length}) at row #{i}")
-                end
-              end
-            end
-            i += 1
-          end
+          check_views(vb.as_ptr(Arrow::StringView), len, data_bufs, validity)
 
           {vb, data_bufs, len, validity}
         rescue ex
@@ -3508,42 +3058,131 @@ module Arrow
           validity.try(&.release)
           raise ex
         end
+      ensure
+        Arrow.keep_alive(vb)
       end
 
-      private def decode_decimal128(
+      private def decode_dictionary(
         dt : Arrow::DataType,
+        index_type : Arrow::DataType,
+        id : Int64,
         cursor : Pointer(TableDecodeCursor),
-        body : Bytes,
+        body : Body,
         pool : Arrow::MemoryPool,
-      ) : Arrow::Decimal128Array
+      ) : Arrow::DictionaryArray
+        store = cursor.value.dictionaries
+        raise Error.new("Arrow IPC column is dictionary-encoded, but dictionary #{id} is not available") unless store
         node = cursor.value.next_node
         val_meta = cursor.value.next_buffer
         data_meta = cursor.value.next_buffer
         len = validate_node_length(node)
+        # A writer may omit the dictionary when no row of the column uses it.
+        all_null = node.null_count == len
+        values = all_null && !store.has?(id) ? Arrow.empty_array(dt.dict_value_type, pool) : store.fetch(id).retain
 
-        validity = decode_validity(val_meta, body, len, node.null_count, pool)
-        val_buf : Arrow::AlignedBuffer? = nil
+        validity : Arrow::ValidityBitmap? = nil
+        keys_buf : Arrow::AlignedBuffer? = nil
         begin
-          raw = slice_body(body, data_meta)
-          needed = len.to_i64 * Arrow::Decimal128Array::BYTE_WIDTH.to_i64
-          if needed > raw.size.to_i64
-            raise Error.new("Arrow IPC Decimal128 buffer too small (#{raw.size} < #{needed} for length #{len})")
+          validity = decode_validity(val_meta, body, len, node.null_count, pool)
+          raw = body.slice(data_meta)
+          kb = Arrow::AlignedBuffer.allocate(len.to_i64 * 4_i64, pool: pool, zero: false)
+          keys_buf = kb
+          dst = kb.as_ptr(Int32)
+          case index_type.kind
+          when .int8?   then decode_keys(Int8, raw, dst, len, validity, values.length)
+          when .int16?  then decode_keys(Int16, raw, dst, len, validity, values.length)
+          when .int32?  then decode_keys(Int32, raw, dst, len, validity, values.length)
+          when .int64?  then decode_keys(Int64, raw, dst, len, validity, values.length)
+          when .uint8?  then decode_keys(UInt8, raw, dst, len, validity, values.length)
+          when .uint16? then decode_keys(UInt16, raw, dst, len, validity, values.length)
+          when .uint32? then decode_keys(UInt32, raw, dst, len, validity, values.length)
+          else               decode_keys(UInt64, raw, dst, len, validity, values.length)
           end
-          vb = Arrow::AlignedBuffer.allocate(needed, pool: pool, zero: false)
-          val_buf = vb
-          Intrinsics.memcpy(vb.data_ptr.as(Void*), raw.to_unsafe.as(Void*), needed.to_u64, false) if needed > 0_i64
-          Arrow::Decimal128Array.new(vb, len, validity, dt)
+          Arrow::DictionaryArray.new(Arrow::Int32Array.new(kb, len, nil, Arrow::DataType.int32), values, validity, dt)
         rescue ex
-          val_buf.try(&.release)
+          keys_buf.try(&.release)
           validity.try(&.release)
+          values.release
           raise ex
+        end
+      end
+
+      # Widens indices to `Int32`, checking them against `size` and zeroing null slots.
+      private def decode_keys(
+        type : T.class,
+        raw : Body,
+        dst : Pointer(Int32),
+        len : Int32,
+        validity : Arrow::ValidityBitmap?,
+        size : Int32,
+      ) : Nil forall T
+        if raw.size < len.to_i64 * sizeof(T)
+          raise Error.new("Arrow IPC dictionary index buffer too small (#{raw.size} bytes for length #{len})")
+        end
+        i = 0
+        while i < len
+          if validity.nil? || validity.valid?(i)
+            key = uninitialized T
+            Intrinsics.memcpy(pointerof(key).as(Void*), (raw.ptr + i.to_i64 * sizeof(T)).as(Void*), sizeof(T).to_u64, false)
+            if key < 0 || key >= size
+              raise Error.new("Arrow IPC dictionary index #{key} at row #{i} out of bounds for #{size} values")
+            end
+            dst[i] = key.to_i32!
+          else
+            dst[i] = 0
+          end
+          i += 1
+        end
+      end
+
+      protected def map_entries_type(dt : Arrow::DataType) : Arrow::DataType
+        Arrow::DataType.struct_type(dt.child_fields || [] of Arrow::Field)
+      end
+
+      # Copies `len + 1` list or map offsets into a pool buffer, narrowing 64-bit ones.
+      private def decode_offsets(meta : BufferMeta, body : Body, len : Int32, large : Bool, pool : Arrow::MemoryPool) : Arrow::AlignedBuffer
+        raw = body.slice(meta)
+        needed = (len.to_i64 + 1_i64) * (large ? 8_i64 : 4_i64)
+        # Writers may leave the offsets of an empty array out, or leave one that points
+        # past the child, which they cut to no elements.
+        return Arrow::AlignedBuffer.allocate(4_i64, pool: pool, zero: true) if len == 0
+        if raw.size < needed
+          raise Error.new("Arrow IPC List offsets buffer too small (#{raw.size} < #{needed} for length #{len})")
+        end
+
+        if large
+          buf = Arrow::AlignedBuffer.allocate((len.to_i64 + 1_i64) * 4_i64, pool: pool, zero: false)
+          dst = buf.as_ptr(Int32)
+          (len.to_i64 + 1).times do |i|
+            value = 0_i64
+            Intrinsics.memcpy(pointerof(value).as(Void*), (raw.ptr + i * 8).as(Void*), 8_u64, false)
+            # Out-of-range values become -1, which `validate_offsets` rejects.
+            dst[i] = 0 <= value <= Int32::MAX ? value.to_i32! : -1
+          end
+          buf
+        else
+          raw.to_buffer(needed, alignof(Int32), pool)
+        end
+      end
+
+      # Raises unless offsets start at or above 0, never decrease, and end within the child.
+      private def validate_offsets(offsets : Pointer(Int32), len : Int32, child_length : Int32) : Nil
+        decreasing = false
+        i = 0
+        while i < len
+          decreasing |= offsets[i] > offsets[i &+ 1]
+          i &+= 1
+        end
+        if decreasing || offsets[0] < 0 || offsets[len] > child_length
+          raise Error.new("Invalid Arrow IPC List offsets (first #{offsets[0]}, last #{offsets[len]}, child length #{child_length})")
         end
       end
 
       private def decode_map(
         dt : Arrow::DataType,
+        wire : WireField?,
         cursor : Pointer(TableDecodeCursor),
-        body : Bytes,
+        body : Body,
         pool : Arrow::MemoryPool,
       ) : Arrow::MapArray
         node = cursor.value.next_node
@@ -3555,22 +3194,12 @@ module Arrow
         off_buf : Arrow::AlignedBuffer? = nil
         entries : Arrow::StructArray? = nil
         begin
-          raw_off = slice_body(body, off_meta)
-          needed = (len.to_i64 + 1_i64) * 4_i64
-          if len > 0 && raw_off.size.to_i64 < needed
-            raise Error.new("Arrow IPC Map offsets buffer too small (#{raw_off.size} < #{needed} for length #{len})")
-          end
-          copy_len = Math.min(raw_off.size, needed.to_i32)
-          ob = Arrow::AlignedBuffer.allocate(needed, pool: pool, zero: copy_len < needed.to_i32)
+          ob = decode_offsets(off_meta, body, len, false, pool)
           off_buf = ob
-          Intrinsics.memcpy(ob.data_ptr.as(Void*), raw_off.to_unsafe.as(Void*), copy_len.to_u64, false) if copy_len > 0
 
-          entries_dt = Arrow::DataType.struct_type([
-            {dt.map_key_name, dt.map_key_type},
-            {dt.map_value_name, dt.map_value_type},
-          ])
-          ch = decode_struct(entries_dt, cursor, body, pool)
+          ch = decode_struct(map_entries_type(dt), wire.try(&.children[0]), cursor, body, pool)
           entries = ch
+          validate_offsets(ob.as_ptr(Int32), len, ch.length)
           Arrow::MapArray.new(ob, ch, len, validity, 0, dt)
         rescue ex
           entries.try(&.release)
@@ -3582,8 +3211,9 @@ module Arrow
 
       private def decode_list(
         dt : Arrow::DataType,
+        wire : WireField?,
         cursor : Pointer(TableDecodeCursor),
-        body : Bytes,
+        body : Body,
         pool : Arrow::MemoryPool,
       ) : Arrow::ListArray
         node = cursor.value.next_node
@@ -3595,18 +3225,12 @@ module Arrow
         off_buf : Arrow::AlignedBuffer? = nil
         child : Arrow::ColumnArray? = nil
         begin
-          raw_off = slice_body(body, off_meta)
-          needed = (len.to_i64 + 1_i64) * 4_i64
-          if len > 0 && raw_off.size.to_i64 < needed
-            raise Error.new("Arrow IPC List offsets buffer too small (#{raw_off.size} < #{needed} for length #{len})")
-          end
-          copy_len = Math.min(raw_off.size, needed.to_i32)
-          ob = Arrow::AlignedBuffer.allocate(needed, pool: pool, zero: copy_len < needed.to_i32)
+          ob = decode_offsets(off_meta, body, len, wire ? wire.layout.large? : false, pool)
           off_buf = ob
-          Intrinsics.memcpy(ob.data_ptr.as(Void*), raw_off.to_unsafe.as(Void*), copy_len.to_u64, false) if copy_len > 0
 
-          ch = decode_column(dt.list_element_type, cursor, body, pool)
+          ch = decode_column(dt.list_element_type, wire.try(&.children[0]), cursor, body, pool)
           child = ch
+          validate_offsets(ob.as_ptr(Int32), len, ch.length)
           Arrow::ListArray.new(ob, ch, len, validity, 0, dt)
         rescue ex
           child.try(&.release)
@@ -3618,21 +3242,22 @@ module Arrow
 
       private def decode_struct(
         dt : Arrow::DataType,
+        wire : WireField?,
         cursor : Pointer(TableDecodeCursor),
-        body : Bytes,
+        body : Body,
         pool : Arrow::MemoryPool,
       ) : Arrow::StructArray
         node = cursor.value.next_node
         val_meta = cursor.value.next_buffer
-        len = node.length.to_i32
+        len = validate_node_length(node)
 
         validity = decode_validity(val_meta, body, len, node.null_count, pool)
         struct_fields = dt.struct_fields
         names = Array(String).new(struct_fields.size) { |i| struct_fields[i][0] }
         children = Array(Arrow::ColumnArray).new(struct_fields.size)
         begin
-          struct_fields.each do |_, cdt|
-            children << decode_column(cdt, cursor, body, pool)
+          struct_fields.each_with_index do |(_, cdt), i|
+            children << decode_column(cdt, wire.try(&.children[i]), cursor, body, pool)
           end
           Arrow::StructArray.new(names, children, len, validity, dt)
         rescue ex
@@ -3661,13 +3286,15 @@ module Arrow
       getter? finished : Bool = false
 
       @pool : Arrow::MemoryPool
-      @schema_written : Bool = false
+      @encoder : MessageEncoder? = nil
 
-      # Creates a streaming writer targeting `io` with optional initial `schema` and `pool`.
+      # Creates a streaming writer targeting `io` with optional initial `schema`, `pool`,
+      # and `options`.
       def initialize(
         @io : IO,
         @schema : Arrow::Schema? = nil,
         @pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
+        @options : WriteOptions = WriteOptions.new,
       )
       end
 
@@ -3675,30 +3302,42 @@ module Arrow
       def write_schema(schema : Arrow::Schema? = @schema) : Nil
         raise Error.new("StreamWriter already finished") if @finished
         target = schema || raise Error.new("StreamWriter requires a schema")
-        @schema = target
-        return if @schema_written
-
-        fb_bytes = MetadataCodec.encode_schema_message(target)
-        WireCodec.write_encapsulated_message(@io, fb_bytes, [] of Bytes, 0_i64)
-        @schema_written = true
+        start(target)
       end
 
-      # Writes an encapsulated `RecordBatch` message, automatically writing the schema first if needed.
+      private def start(schema : Arrow::Schema) : MessageEncoder
+        if encoder = @encoder
+          return encoder
+        end
+        encoder = MessageEncoder.new(schema, @options, @pool)
+        encoder.schema_message.write_to(@io)
+        @schema = schema
+        @encoder = encoder
+      end
+
+      # Writes an encapsulated `RecordBatch` message, preceded by the dictionaries it
+      # changes and automatically writing the schema first if needed.
       def write_batch(
         batch : Arrow::RecordBatch,
         pool : Arrow::MemoryPool = @pool,
       ) : Nil
         raise Error.new("StreamWriter already finished") if @finished
-        write_schema(batch.schema) unless @schema_written
-        WireCodec.write_record_batch(@io, batch, pool)
+        start(@schema || batch.schema).encode(batch, pool) { |message| message.write_to(@io) }
       end
 
       # Writes the Arrow IPC end-of-stream (`0xFFFFFFFF 0x00000000`) marker and marks the writer finished.
       def finish : Nil
         return if @finished
-        write_schema if !@schema_written && @schema
+        write_schema if @schema
         WireCodec.write_eos(@io)
+        close
+      end
+
+      # Releases dictionaries kept for comparison. `#finish` does this too; call it when
+      # abandoning a stream early. Does not close `#io`.
+      def close : Nil
         @finished = true
+        @encoder.try(&.close)
       end
 
       # Encodes `schema` and `batches` directly into an exact-sized Arrow IPC Stream byte buffer.
@@ -3706,8 +3345,25 @@ module Arrow
         schema : Arrow::Schema,
         batches : Array(Arrow::RecordBatch),
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
+        options : WriteOptions = WriteOptions.new,
       ) : Bytes
-        WireCodec.encode_stream_exact(schema, batches, pool)
+        encoder = MessageEncoder.new(schema, options, pool)
+        messages = [encoder.schema_message]
+        begin
+          batches.each { |batch| encoder.encode_into(messages, batch, pool) }
+          size = messages.sum(&.size) + EOS_MARKER.size
+          if size > Int32::MAX
+            raise Error.new("Arrow IPC stream size #{size} exceeds maximum single Bytes capacity")
+          end
+          result = WireCodec.alloc_uninitialized_bytes(size.to_i32)
+          target = result.to_unsafe
+          messages.each { |message| target = message.write_to(target) }
+          EOS_MARKER.copy_to(target, EOS_MARKER.size)
+          result
+        ensure
+          messages.each(&.release)
+          encoder.close
+        end
       end
 
       # Drains an `Arrow::BatchStream` into `io` in Arrow IPC Stream format, releasing
@@ -3716,26 +3372,36 @@ module Arrow
         stream : Arrow::BatchStream,
         io : IO,
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
+        options : WriteOptions = WriteOptions.new,
       ) : Int64
-        writer = new(io, stream.schema, pool)
-        writer.write_schema(stream.schema)
+        # The stream is closed even if its schema cannot be written.
+        writer = new(io, stream.schema, pool, options)
+        writer.write_schema
         rows = 0_i64
         stream.each_batch do |batch|
           begin
-            unless batch.empty?
-              writer.write_batch(batch, pool)
-              rows += batch.row_count
-            end
+            writer.write_batch(batch, pool)
+            rows += batch.row_count
           ensure
             batch.release
           end
         end
         writer.finish
         rows
+      ensure
+        begin
+          writer.try(&.close)
+        ensure
+          stream.close
+        end
       end
     end
 
     # Streaming reader for the official Apache Arrow IPC Stream format.
+    #
+    # Threads may share one reader: each call to `#read_batch` returns a different batch.
+    # Malformed or truncated input raises `Arrow::Error`; other failures of `#io` pass
+    # through.
     #
     # ```
     # reader = Arrow::IPC::StreamReader.new(io)
@@ -3751,49 +3417,63 @@ module Arrow
     class StreamReader
       # Source `IO` containing the Arrow IPC Stream.
       getter io : IO
-      # Cached `Arrow::Schema` parsed by `#read_schema`, or `nil` before reading.
-      getter schema : Arrow::Schema?
+
+      @decoder = MessageDecoder.new
+      @finished = false
+      @lock = Sync::Mutex.new
 
       # Creates a streaming reader over `io`.
       def initialize(@io : IO)
       end
 
+      # Cached `Arrow::Schema` parsed by `#read_schema`, or `nil` before reading.
+      def schema : Arrow::Schema?
+        @decoder.schema?
+      end
+
+      # Releases dictionaries kept for later batches. Reaching the end of the stream
+      # does this too; call it when abandoning a stream early. Does not close `#io`.
+      def close : Nil
+        @decoder.close
+      end
+
       # Reads and caches the leading Arrow IPC `Schema` message from the stream.
       def read_schema : Arrow::Schema
-        if existing = @schema
+        @lock.synchronize { load_schema }
+      end
+
+      private def load_schema : Arrow::Schema
+        if existing = @decoder.schema?
           return existing
         end
 
-        res = WireCodec.read_encapsulated_message(@io)
-        raise Error.new("Unexpected EOF while reading Arrow IPC Schema message") unless res
-
-        msg_table, _ = res
-        header_type = msg_table.get_u8(1, 0_u8)
-        unless header_type == MESSAGE_HEADER_SCHEMA
-          raise Error.new("Expected Arrow IPC Schema message (1), got header_type=#{header_type}")
-        end
-
-        schema_tbl = msg_table.get_table(2) || raise Error.new("Arrow IPC Schema message missing header table")
-        parsed = MetadataCodec.parse_schema(schema_tbl)
-        @schema = parsed
+        table, body = WireCodec.read_message(@io, Arrow::MemoryPool.default) ||
+                      raise Error.new("Unexpected EOF while reading Arrow IPC Schema message")
+        body.owner.try(&.release)
+        parsed = IPC.wrap_decode_errors { MetadataCodec.parse_schema_message(table) }
+        @decoder = MessageDecoder.new(parsed)
         parsed
       end
 
       # Reads the next `RecordBatch` from the stream, or returns `nil` at EOS/EOF.
       # Caller owns the returned batch and must call `#release`.
       def read_batch(pool : Arrow::MemoryPool = Arrow::MemoryPool.default) : Arrow::RecordBatch?
-        schema = @schema || read_schema
-        res = WireCodec.read_encapsulated_message(@io)
-        return nil unless res
-
-        msg_table, body = res
-        header_type = msg_table.get_u8(1, 0_u8)
-        unless header_type == MESSAGE_HEADER_RECORD_BATCH
-          raise Error.new("Expected Arrow IPC RecordBatch message (3), got header_type=#{header_type}")
+        @lock.synchronize do
+          return nil if @finished
+          load_schema
+          while message = WireCodec.read_message(@io, pool)
+            table, body = message
+            begin
+              batch = @decoder.decode_message(table, body, pool)
+            ensure
+              body.owner.try(&.release)
+            end
+            return batch if batch
+          end
+          @finished = true
+          close
+          nil
         end
-
-        rb_tbl = msg_table.get_table(2) || raise Error.new("Arrow IPC RecordBatch message missing header table")
-        WireCodec.decode_record_batch(rb_tbl, body, schema, pool)
       end
 
       # Decodes a complete Arrow IPC Stream byte slice into `{Schema, Array(RecordBatch)}`.
@@ -3809,10 +3489,12 @@ module Arrow
           while batch = reader.read_batch(pool)
             batches << batch
           end
-          {schema, batches}
+          {schema.is_a?(WireSchema) ? schema.written : schema, batches}
         rescue ex
           batches.each(&.release)
           raise ex
+        ensure
+          reader.close
         end
       end
     end
@@ -3832,36 +3514,45 @@ module Arrow
       getter schema : Arrow::Schema?
       # `Block` descriptors accumulated for each written `RecordBatch`.
       getter blocks : Array(Block)
+      # `Block` descriptors accumulated for each written dictionary or dictionary delta.
+      getter dictionary_blocks : Array(Block)
       # Returns `true` after `#finish` has written the footer and trailing magic.
       getter? finished : Bool = false
 
       @pool : Arrow::MemoryPool
       @pos : Int64 = 0_i64
-      @header_written : Bool = false
+      @encoder : MessageEncoder? = nil
 
-      # Creates an Arrow IPC File writer targeting `io` with optional initial `schema` and `pool`.
+      # Creates an Arrow IPC File writer targeting `io` with optional initial `schema`,
+      # `pool`, and `options`.
       def initialize(
         @io : IO,
         @schema : Arrow::Schema? = nil,
         @pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
+        @options : WriteOptions = WriteOptions.new,
       )
         @blocks = [] of Block
+        @dictionary_blocks = [] of Block
       end
 
       # Writes the `"ARROW1\0\0"` file header magic and initial `Schema` message.
       def write_schema(schema : Arrow::Schema? = @schema) : Nil
         raise Error.new("FileWriter already finished") if @finished
         target = schema || raise Error.new("FileWriter requires a schema")
-        @schema = target
-        return if @header_written
+        start(target)
+      end
 
+      private def start(schema : Arrow::Schema) : MessageEncoder
+        if encoder = @encoder
+          return encoder
+        end
+        encoder = MessageEncoder.new(schema, @options, @pool, append_only: true)
+        message = encoder.schema_message
         @io.write(FILE_HEADER_MAGIC)
-        @pos += FILE_HEADER_MAGIC.size.to_i64
-
-        fb_bytes = MetadataCodec.encode_schema_message(target)
-        meta_len, _ = WireCodec.write_encapsulated_message(@io, fb_bytes, [] of Bytes, 0_i64)
-        @pos += meta_len.to_i64
-        @header_written = true
+        message.write_to(@io)
+        @pos = FILE_HEADER_MAGIC.size.to_i64 + message.size
+        @schema = schema
+        @encoder = encoder
       end
 
       # Writes a `RecordBatch` block and records its `Block` offset/size for the file footer.
@@ -3870,32 +3561,41 @@ module Arrow
         pool : Arrow::MemoryPool = @pool,
       ) : Block
         raise Error.new("FileWriter already finished") if @finished
-        write_schema(batch.schema) unless @header_written
+        start(@schema || batch.schema).encode(batch, pool) do |message|
+          message.write_to(@io)
+          record(message)
+        end
+        @blocks.last
+      end
 
-        block_offset = @pos
-        meta_len, body_len = WireCodec.write_record_batch(@io, batch, pool)
-        @pos += meta_len.to_i64 + body_len
-
-        block = Block.new(block_offset, meta_len, body_len)
-        @blocks << block
-        block
+      # Notes the block of a message just written.
+      private def record(message : Message) : Nil
+        block = Block.new(@pos, message.metadata_length, message.body_length)
+        (message.kind.dictionary_batch? ? @dictionary_blocks : @blocks) << block
+        @pos += message.size
       end
 
       # Writes the EOS marker, FlatBuffers `Footer`, 4-byte footer length, and trailing `"ARROW1"` magic.
       def finish : Nil
         return if @finished
-        write_schema unless @header_written
-        target_schema = @schema || raise Error.new("FileWriter cannot finish without schema")
+        encoder = start(@schema || raise Error.new("FileWriter requires a schema"))
+        write_trailer(@io, encoder)
+        close
+      end
 
-        WireCodec.write_eos(@io)
-        @pos += 8_i64
+      private def write_trailer(io : IO, encoder : MessageEncoder) : Nil
+        WireCodec.write_eos(io)
+        footer = MetadataCodec.encode_footer(encoder.schema, @dictionary_blocks, @blocks, encoder.wires)
+        io.write(footer)
+        io.write_bytes(footer.size.to_i32, IO::ByteFormat::LittleEndian)
+        io.write(FILE_MAGIC)
+      end
 
-        footer_bytes = MetadataCodec.encode_footer(target_schema, [] of Block, @blocks)
-        @io.write(footer_bytes)
-        @io.write_bytes(footer_bytes.size.to_i32, IO::ByteFormat::LittleEndian)
-        @io.write(FILE_MAGIC)
-        @pos += footer_bytes.size.to_i64 + 10_i64
+      # Releases dictionaries kept for comparison. `#finish` does this too; call it when
+      # abandoning a file early. Does not close `#io`.
+      def close : Nil
         @finished = true
+        @encoder.try(&.close)
       end
 
       # Writes `schema` and all `batches` as a complete Arrow IPC File (Feather v2) to `io`.
@@ -3904,15 +3604,48 @@ module Arrow
         schema : Arrow::Schema,
         batches : Array(Arrow::RecordBatch),
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
+        options : WriteOptions = WriteOptions.new,
       ) : Nil
-        if io.is_a?(IO::Memory) && io.writable? && io.pos == 0 && io.bytesize == 0
-          WireCodec.write_file_into_memory(io, schema, batches, pool)
-          return
+        writer = new(io, schema, pool, options)
+        begin
+          if io.is_a?(IO::Memory) && io.writable? && io.pos == 0 && io.bytesize == 0
+            writer.write_all_into(io, batches)
+          else
+            writer.write_schema
+            batches.each { |b| writer.write_batch(b, pool) }
+            writer.finish
+          end
+        ensure
+          writer.close
         end
-        writer = new(io, schema, pool)
-        writer.write_schema(schema)
-        batches.each { |b| writer.write_batch(b, pool) }
-        writer.finish
+      end
+
+      # Writes a whole file into the empty `io`, growing it only once.
+      protected def write_all_into(io : IO::Memory, batches : Array(Arrow::RecordBatch)) : Nil
+        encoder = MessageEncoder.new(@schema || raise(Error.new("FileWriter requires a schema")), @options, @pool, append_only: true)
+        @encoder = encoder
+        messages = [encoder.schema_message]
+        begin
+          batches.each { |batch| encoder.encode_into(messages, batch, @pool) }
+          @pos = FILE_HEADER_MAGIC.size.to_i64 + messages[0].size
+          messages.each { |message| record(message) unless message.kind.schema? }
+          trailer = IO::Memory.new
+          write_trailer(trailer, encoder)
+          total = @pos + trailer.size
+          if total > Int32::MAX
+            raise Error.new("Arrow IPC file size #{total} exceeds maximum single IO::Memory capacity")
+          end
+
+          io.pos = total.to_i32 - 1
+          io.write_byte(0_u8)
+          target = io.to_slice.to_unsafe
+          FILE_HEADER_MAGIC.copy_to(target, FILE_HEADER_MAGIC.size)
+          target += FILE_HEADER_MAGIC.size
+          messages.each { |message| target = message.write_to(target) }
+          trailer.to_slice.copy_to(target, trailer.size)
+        ensure
+          messages.each(&.release)
+        end
       end
 
       # Streams batches from `stream` into a complete Arrow IPC File in `io`, releasing
@@ -3921,26 +3654,36 @@ module Arrow
         stream : Arrow::BatchStream,
         io : IO,
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
+        options : WriteOptions = WriteOptions.new,
       ) : Int64
-        writer = new(io, stream.schema, pool)
-        writer.write_schema(stream.schema)
+        # The stream is closed even if its schema cannot be written.
+        writer = new(io, stream.schema, pool, options)
+        writer.write_schema
         rows = 0_i64
         stream.each_batch do |batch|
           begin
-            unless batch.empty?
-              writer.write_batch(batch, pool)
-              rows += batch.row_count
-            end
+            writer.write_batch(batch, pool)
+            rows += batch.row_count
           ensure
             batch.release
           end
         end
         writer.finish
         rows
+      ensure
+        begin
+          writer.try(&.close)
+        ensure
+          stream.close
+        end
       end
     end
 
     # Random-access reader for the official Apache Arrow IPC File (Feather v2) format.
+    #
+    # Threads may share one reader. Two readers must not share one `IO` across threads.
+    # Malformed or truncated input raises `Arrow::Error`; other failures of `#io` pass
+    # through.
     #
     # ```
     # reader = Arrow::IPC::FileReader.new(io)
@@ -3958,9 +3701,17 @@ module Arrow
       # Decoded `Footer` parsed from the end of the file.
       getter footer : Footer
 
+      @dictionaries : DictionaryStore? = nil
+      # Guards the position of `#io` and the dictionaries.
+      @lock = Sync::Mutex.new
+
       # Opens an Arrow IPC File from seekable `io` and parses its footer.
       def initialize(@io : IO)
         @footer = FileReader.read_footer(@io)
+      end
+
+      # Reads batches from `io` using an already parsed `footer`.
+      def initialize(@io : IO, @footer : Footer)
       end
 
       # Returns the `Arrow::Schema` stored in the file footer.
@@ -3978,7 +3729,37 @@ module Arrow
         index : Int32,
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
       ) : Arrow::RecordBatch
-        FileReader.read_batch_at(@io, @footer, index, pool)
+        read_batch(index, pool, nil)
+      end
+
+      # Decodes only the columns of `projection`.
+      protected def read_batch(index : Int32, pool : Arrow::MemoryPool, projection : Projection?) : Arrow::RecordBatch
+        if @footer.dictionaries.empty? || !(projection.nil? || projection.dictionaries?(@footer.schema))
+          table, body = @lock.synchronize { FileReader.read_batch_message(@io, @footer, index, pool) }
+          FileReader.decode_batch(table, body, @footer.schema, pool, projection) { nil }
+        else
+          @lock.synchronize do
+            table, body = FileReader.read_batch_message(@io, @footer, index, pool)
+            FileReader.decode_batch(table, body, @footer.schema, pool, projection) { dictionaries(pool) }
+          end
+        end
+      end
+
+      # Releases dictionaries cached for later reads. Does not close `#io`.
+      def close : Nil
+        @lock.synchronize { drop_dictionaries }
+      end
+
+      private def drop_dictionaries : Nil
+        @dictionaries.try(&.release)
+        @dictionaries = nil
+      end
+
+      private def dictionaries(pool : Arrow::MemoryPool) : DictionaryStore
+        cached = @dictionaries
+        return cached if cached && cached.pool.same?(pool)
+        drop_dictionaries
+        @dictionaries = FileReader.read_dictionaries(@io, @footer, pool)
       end
 
       # Reads every `RecordBatch` in the file. Caller must call `#release` on each.
@@ -3997,6 +3778,10 @@ module Arrow
 
       # Validates header/footer magic and parses the FlatBuffers `Footer` from seekable `io`.
       def self.read_footer(io : IO) : Footer
+        IPC.wrap_decode_errors { load_footer(io) }
+      end
+
+      private def self.load_footer(io : IO) : Footer
         file_size = Arrow::File::IOUtils.io_size(io)
         if file_size < 18_i64
           raise Error.new("Arrow IPC file too small (#{file_size} bytes)")
@@ -4004,6 +3789,7 @@ module Arrow
 
         header = Arrow::File::IOUtils.read_range(io, 0_i64, 6)
         unless header == FILE_MAGIC
+          raise UnsupportedError.new("Feather V1 files are not supported, only V2") if header[0, 4] == "FEA1".to_slice
           raise Error.new("Invalid Arrow IPC file header magic")
         end
 
@@ -4021,32 +3807,73 @@ module Arrow
         MetadataCodec.parse_footer(footer_bytes)
       end
 
-      # Seeks to block `index` in `footer` and decodes its `RecordBatch` from `io`.
-      def self.read_batch_at(
-        io : IO,
-        footer : Footer,
-        index : Int32,
-        pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
-      ) : Arrow::RecordBatch
+      # Decodes every dictionary block of `footer`. The caller must release the result.
+      protected def self.read_dictionaries(io : IO, footer : Footer, pool : Arrow::MemoryPool) : DictionaryStore
+        store = DictionaryStore.new(pool)
+        begin
+          footer.dictionaries.each_with_index do |block, i|
+            table, body = read_block(io, block, "dictionary block #{i}", pool)
+            begin
+              IPC.wrap_decode_errors do
+                WireCodec.decode_dictionary_batch_message(table, body, footer.schema, store, allow_replacement: false)
+              end
+            ensure
+              body.owner.try(&.release)
+            end
+          end
+          store
+        rescue ex
+          store.release
+          raise ex
+        end
+      end
+
+      private def self.read_block(io : IO, block : Block, name : String, pool : Arrow::MemoryPool) : {FlatBuffers::Table, Body}
+        raise Error.new("Invalid Arrow IPC offset #{block.offset} for #{name}") if block.offset < 0
+        message = IPC.wrap_decode_errors do
+          io.seek(block.offset, IO::Seek::Set)
+          WireCodec.read_message(io, pool)
+        end
+        message || raise Error.new("Unexpected EOF reading Arrow IPC #{name}")
+      end
+
+      protected def self.read_batch_message(io : IO, footer : Footer, index : Int32, pool : Arrow::MemoryPool) : {FlatBuffers::Table, Body}
         if index < 0 || index >= footer.record_batches.size
           raise IndexOutOfBoundsError.new(
             "Arrow IPC batch index #{index} out of bounds for #{footer.record_batches.size} batches"
           )
         end
+        read_block(io, footer.record_batches[index], "RecordBatch block #{index}", pool)
+      end
 
-        block = footer.record_batches[index]
-        io.seek(block.offset, IO::Seek::Set)
-        res = WireCodec.read_encapsulated_message(io)
-        raise Error.new("Unexpected EOF reading Arrow IPC RecordBatch block #{index}") unless res
-
-        msg_table, body = res
-        header_type = msg_table.get_u8(1, 0_u8)
-        unless header_type == MESSAGE_HEADER_RECORD_BATCH
-          raise Error.new("Expected Arrow IPC RecordBatch at block #{index}, got header_type=#{header_type}")
+      # Decodes a batch message, releasing its body.
+      protected def self.decode_batch(table : FlatBuffers::Table, body : Body, schema : Arrow::Schema, pool : Arrow::MemoryPool, projection : Projection? = nil, & : -> DictionaryStore?) : Arrow::RecordBatch
+        IPC.wrap_decode_errors do
+          WireCodec.decode_record_batch_message(table, body, schema, pool, yield, projection)
         end
+      ensure
+        body.owner.try(&.release)
+      end
 
-        rb_tbl = msg_table.get_table(2) || raise Error.new("Arrow IPC RecordBatch block #{index} missing header table")
-        WireCodec.decode_record_batch(rb_tbl, body, footer.schema, pool)
+      # Seeks to block `index` in `footer` and decodes its `RecordBatch` from `io`.
+      # Reads the file's dictionaries on every call unless `dictionaries` is given;
+      # prefer `#read_batch` for files with dictionary-encoded columns.
+      def self.read_batch_at(
+        io : IO,
+        footer : Footer,
+        index : Int32,
+        pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
+        dictionaries : DictionaryStore? = nil,
+      ) : Arrow::RecordBatch
+        table, body = read_batch_message(io, footer, index, pool)
+        own_store : DictionaryStore? = nil
+        begin
+          decode_batch(table, body, footer.schema, pool) do
+            dictionaries || (own_store = read_dictionaries(io, footer, pool) unless footer.dictionaries.empty?)
+          end
+        ensure
+          own_store.try(&.release)
+        end
       end
 
       # Reads an entire Arrow IPC File from `io`, returning `{Schema, Array(RecordBatch)}`.
@@ -4055,7 +3882,12 @@ module Arrow
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
       ) : {Arrow::Schema, Array(Arrow::RecordBatch)}
         reader = new(io)
-        {reader.schema, reader.read_all(pool)}
+        begin
+          schema = reader.schema
+          {schema.is_a?(WireSchema) ? schema.written : schema, reader.read_all(pool)}
+        ensure
+          reader.close
+        end
       end
     end
   end

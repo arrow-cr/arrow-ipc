@@ -1,5 +1,5 @@
 name: arrow-ipc
-version: 1.0.0
+version: 1.0.1
 authors:
   - Stephen Belanger
 
@@ -20,6 +20,9 @@ dependencies:
   flatbuffers:
     github: Qard/flatbuffers.cr
     branch: main
+  zstd:
+    github: compress-cr/zstd
+    version: ~> 1.0.0
 
 homepage: https://github.com/arrow-cr/arrow-ipc
 repository: https://github.com/arrow-cr/arrow-ipc

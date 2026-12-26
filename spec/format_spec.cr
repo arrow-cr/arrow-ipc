@@ -1,4 +1,5 @@
 require "./spec_helper"
+require "./support/gold_fixtures"
 require "file_utils"
 
 include Arrow
@@ -202,6 +203,73 @@ describe Arrow::IPC::Format do
       end
       mid_metrics.rows_read.should eq(3_i64)
       mid_metrics.row_groups_read.should eq(1_i64)
+    end
+  end
+
+  it "decodes projected columns alone, wherever they are" do
+    pool = Arrow::MemoryPool.new
+    options = [
+      Arrow::IPC::WriteOptions.new,
+      Arrow::IPC::WriteOptions.new(compression: :lz4_frame, dictionaries: false),
+      Arrow::IPC::WriteOptions.new(compression: :zstd),
+    ]
+    GoldFixtures.each_pair do |name, _, little|
+      schema, batches = Arrow::IPC.decode_stream(little, pool)
+      options.each do |option|
+        io = IO::Memory.new
+        Arrow::IPC::FileWriter.write_file(io, schema, batches, pool, option)
+        footer = Arrow::IPC::FileReader.read_footer(io)
+        written = Arrow::IPC::FileReader.read_file(io, pool)[1]
+        last = schema.size - 1
+        projections = (0..last).map { |i| [i] }.to_a << (0..last).to_a.reverse! << [last, 0, last] << [] of Int32
+        # A schema that was not read from a file does not tell where columns end.
+        plain = Arrow::IPC::Footer.new(footer.version, Arrow::Schema.new(footer.schema.fields), footer.dictionaries, footer.record_batches)
+        projections.map { |projection| {footer, projection} }.push({plain, [last]}).each do |source, projection|
+          next if source.schema.same?(plain.schema) && !footer.dictionaries.empty?
+          stream = Arrow::IPC::FileBatchStream.new(io, source, projection, pool)
+          got = stream.collect_batches
+          stream.close
+          got.size.should eq(batches.size)
+          got.zip(written) do |batch, whole|
+            batch.row_count.should eq(whole.row_count)
+            batch.columns.zip(projection) do |column, i|
+              {name, projection, column.value_equal?(whole[i])}.should eq({name, projection, true})
+            end
+          end
+          got.each(&.release)
+        end
+        written.each(&.release)
+      end
+      batches.each(&.release)
+    end
+    pool.trim_cache
+    pool.used_bytes.should eq(0)
+  end
+
+  it "leaves columns that are not projected alone" do
+    pool = Arrow::MemoryPool.new
+    columns = [Arrow::Int64Array.from_values([1_i64] * 100, pool: pool), Arrow::Int64Array.from_values([2_i64] * 100, pool: pool)] of Arrow::ColumnArray
+    schema = Arrow::Schema.new([Arrow::Field.new("a", Arrow::DataType.int64), Arrow::Field.new("b", Arrow::DataType.int64)])
+    batch = Arrow::RecordBatch.new(schema, columns)
+    io = IO::Memory.new
+    format = Arrow::IPC::Format.new(pool, Arrow::IPC::WriteOptions.new(compression: :zstd))
+    format.write_batches(io, schema, [batch])
+    batch.release
+    # Damages the first compressed buffer behind its length.
+    magic = Bytes[0x28, 0xb5, 0x2f, 0xfd]
+    bytes = io.to_slice
+    bytes[(0..).find! { |i| bytes[i, 4] == magic }] = 0
+    got = format.read_all(IO::Memory.new(bytes), Arrow::File::ReadOptions.new(projection: [1], pool: pool))
+    got[0]["b"].as(Arrow::Int64Array).to_a.should eq([2_i64] * 100)
+    got.each(&.release)
+    expect_raises(Arrow::Error) { format.read_all(IO::Memory.new(bytes), Arrow::File::ReadOptions.new(projection: [0], pool: pool)) }
+    pool.trim_cache
+    pool.used_bytes.should eq(0)
+  end
+
+  it "names Feather V1 files as what they are" do
+    expect_raises(Arrow::UnsupportedError, "Feather V1") do
+      Arrow::IPC::FileReader.read_footer(IO::Memory.new("FEA1#{"\0" * 32}FEA1"))
     end
   end
 

@@ -495,6 +495,27 @@ describe Arrow::IPC do
       end
     end
 
+    it "closes the source stream when the schema cannot be written" do
+      schema = Schema.new([Field.new("id", DataType.int64, nullable: false)])
+      # One dictionary id for a schema without dictionaries.
+      refused = IPC::WriteOptions.new(dictionary_ids: [1_i64])
+      with_checked_pool do |pool|
+        {IPC::StreamWriter, IPC::FileWriter}.each do |writer|
+          batch = RecordBatch.new(schema, [Int64Array.from_values([1_i64, 2_i64], pool: pool)] of ColumnArray)
+          expect_raises(SchemaError, /dictionary_ids/) do
+            writer.write_stream(ArrayBatchStream.new(schema, [batch]), IO::Memory.new, pool, refused)
+          end
+          pool.used_bytes.should eq(0)
+
+          batch = RecordBatch.new(schema, [Int64Array.from_values([1_i64, 2_i64], pool: pool)] of ColumnArray)
+          expect_raises(IO::Error) do
+            writer.write_stream(ArrayBatchStream.new(schema, [batch]), IO::Memory.new(Bytes.new(4)), pool)
+          end
+          pool.used_bytes.should eq(0)
+        end
+      end
+    end
+
     it "writes Arrow::BatchStream via StreamWriter.write_stream and FileWriter.write_stream" do
       with_checked_pool do |pool|
         schema = Schema.new([
