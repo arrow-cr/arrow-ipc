@@ -1,5 +1,5 @@
 name: arrow-ipc
-version: 1.0.1
+version: 1.0.2
 authors:
   - Stephen Belanger
 
@@ -10,16 +10,16 @@ description: |
 dependencies:
   arrow-array:
     github: arrow-cr/arrow-array
-    version: ~> 1.0.0
+    version: ~> 1.0.2
   arrow-select:
     github: arrow-cr/arrow-select
-    version: ~> 1.0.0
+    version: ~> 1.0.2
   arrow-file:
     github: arrow-cr/arrow-file
-    version: ~> 1.0.0
+    version: ~> 1.0.2
   flatbuffers:
     github: Qard/flatbuffers.cr
-    branch: main
+    commit: 529284aa5126c09d4575b04fd1734e48a8a88596
   zstd:
     github: compress-cr/zstd
     version: ~> 1.0.0
